@@ -138,6 +138,8 @@ class TariffProfileState:
     primacy: int
     rate_components: list[TariffRateComponentState] = field(default_factory=list)
     discovered_from_fsa_href: str | None = None
+    #: The TariffProfileList href the profile was read from.
+    tp_list_href: str | None = None
 
 
 @dataclass

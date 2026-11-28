@@ -549,9 +549,11 @@ async def _discover_tariffs_for_fsa(
             # and keeps discovered_from_fsa_href deterministic (first FSA wins).
             if not tp.href or tp.href in profiles:
                 continue
-            profiles[tp.href] = await _discover_tariff_profile(
+            tp_state = await _discover_tariff_profile(
                 client, tp, tp.href, fsa.href, previous.get(tp.href) if previous else None
             )
+            tp_state.tp_list_href = tp_list_href
+            profiles[tp.href] = tp_state
     return True
 
 
@@ -1373,22 +1375,29 @@ async def refresh_tariffs(client: Sep2Client, state: DiscoveredState) -> None:
 
     Only a successful read removes anything. A list read that fails keeps
     what the previous tree held below it, so a transient failure does not end
-    a live price.
+    a live price. Each TariffProfileList is read once per refresh, however
+    many FSAs link to it, so a failed second read cannot undo a removal the
+    first read confirmed.
     """
     if not state.pricing_enabled:
         return
     previous = state.tariff_profiles
     profiles: dict[str, TariffProfileState] = {}
-    lists_read = True
+    # TariffProfileList href -> whether this refresh read it successfully.
+    list_reads: dict[str, bool] = {}
     for edev_state in list(state.end_devices.values()):
         for fsa in list(edev_state.fsa_list):
-            if not await _discover_tariffs_for_fsa(client, fsa, state, profiles, previous):
-                lists_read = False
-    if not lists_read:
-        # A TariffProfileList read failed, so a profile missing from this walk
-        # may still be served.
-        for href, tp_state in previous.items():
-            profiles.setdefault(href, tp_state)
+            tp_list_href = _extract_href(fsa.tariff_profile_list_link)
+            if tp_list_href is None or tp_list_href in list_reads:
+                continue
+            list_reads[tp_list_href] = await _discover_tariffs_for_fsa(
+                client, fsa, state, profiles, previous
+            )
+    for href, tp_state in previous.items():
+        # A profile missing from this walk may still be served when the list
+        # it came from could not be read.
+        if href not in profiles and list_reads.get(tp_state.tp_list_href or "") is False:
+            profiles[href] = tp_state
     state.tariff_profiles = profiles
 
 

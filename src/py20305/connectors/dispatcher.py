@@ -153,6 +153,10 @@ class ConnectorDispatcher:
         # logged once per control for as long as the device stays listed.
         self._missing_connector_reported: set[str] = set()
         self._checked_connector_classes: set[type] = set()
+        #: (relay group, stream) -> the last queued schedule notification
+        #: delivery. Each delivery waits for the one before it, so a connector
+        #: receives a stream's notifications in the order they were relayed.
+        self._relay_tails: dict[tuple[object, str], asyncio.Task[None]] = {}
 
     @property
     def telemetry(self) -> DeviceTelemetryEmitter | None:
@@ -910,12 +914,16 @@ class ConnectorDispatcher:
 
         The de-duped connectors are notified **concurrently** so one slow
         connector can't delay delivery to the others; each call is
-        error-isolated.
+        error-isolated. Each connector receives a stream's notifications one at
+        a time, in the order they were relayed: a delivery starts only after
+        the previous delivery of that stream to the same connector finished.
+        Without this, an older notification still in delivery could finish
+        after a newer one and leave the connector on stale schedule data.
         """
         from py20305.diagnostics import report
 
         seen: set[object] = set()
-        targets: list[tuple[str, BaseConnector]] = []
+        targets: list[tuple[object, str, BaseConnector]] = []
         for lfdi in lfdis:
             try:
                 connector = await self._resolve_connector_by_lfdi(lfdi)
@@ -941,12 +949,48 @@ class ConnectorDispatcher:
             if group in seen:
                 continue
             seen.add(group)
-            targets.append((lfdi, connector))
+            targets.append((group, lfdi, connector))
 
         if targets:
             await asyncio.gather(
-                *(self._notify_one(lfdi, connector, notification) for lfdi, connector in targets)
+                *(
+                    self._queue_notification(group, lfdi, connector, notification)
+                    for group, lfdi, connector in targets
+                )
             )
+
+    def _queue_notification(
+        self,
+        group: object,
+        lfdi: str,
+        connector: BaseConnector,
+        notification: ScheduleNotification,
+    ) -> asyncio.Task[None]:
+        """Start a delivery that runs after the previous one of its stream to *group*."""
+        key = (group, notification.stream)
+        previous = self._relay_tails.get(key)
+        task = asyncio.create_task(self._notify_after(previous, lfdi, connector, notification))
+        self._relay_tails[key] = task
+
+        def _forget(finished: asyncio.Task[None]) -> None:
+            if self._relay_tails.get(key) is finished:
+                del self._relay_tails[key]
+
+        task.add_done_callback(_forget)
+        return task
+
+    async def _notify_after(
+        self,
+        previous: asyncio.Task[None] | None,
+        lfdi: str,
+        connector: BaseConnector,
+        notification: ScheduleNotification,
+    ) -> None:
+        """Wait for *previous* to finish, however it ends, then deliver *notification*."""
+        if previous is not None:
+            # asyncio.wait does not raise when previous failed or was cancelled.
+            await asyncio.wait({previous})
+        await self._notify_one(lfdi, connector, notification)
 
     async def _notify_one(
         self,
