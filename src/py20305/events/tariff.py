@@ -164,9 +164,10 @@ class TariffProcessor:
         #: rate-component href -> mRID of the last-relayed active interval (or
         #: None). Used to fire the relay only on a transition.
         self._active: dict[str, bytes | None] = {}
-        #: rate-component href -> the last relayed active-price notification.
-        #: Used to relay the interval's end when no interval follows it.
-        self._relayed: dict[str, ScheduleNotification] = {}
+        #: rate-component href -> (timebase scope, last relayed active-price
+        #: notification). Used to relay the interval's end when no interval
+        #: follows it or the server stops listing its RateComponent.
+        self._relayed: dict[str, tuple[str | None, ScheduleNotification]] = {}
         #: Scope (FSA href or None) -> the earliest interval boundary after the
         #: last run, in that scope's server epoch seconds.
         self._boundaries: dict[str | None, int] = {}
@@ -241,9 +242,12 @@ class TariffProcessor:
         # Likewise bound the transition map to live rate components so a schedule
         # whose RateComponents changed (server edits, re-walk) doesn't leak hrefs.
         self._active = {href: mrid for href, mrid in self._active.items() if href in live_rc_hrefs}
-        self._relayed = {
-            href: note for href, note in self._relayed.items() if href in live_rc_hrefs
-        }
+        # A RateComponent or TariffProfile the server no longer lists ends its
+        # active price. Relay that end before forgetting the component.
+        for href in [href for href in self._relayed if href not in live_rc_hrefs]:
+            scope, ended = self._relayed.pop(href)
+            now = int(self._timebase.now(scope))
+            self._emit(self._ended_notification(ended, (), all_lfdis, now))
         if fetch_failed:
             self._fetch_failures += 1
             backoff = _PRICE_RETRY_INITIAL_S * 2 ** min(self._fetch_failures - 1, 8)
@@ -280,9 +284,10 @@ class TariffProcessor:
             # it. Relay the end, and record the transition so the next active
             # interval relays.
             self._active[rc_state.href] = None
-            ended = self._relayed.pop(rc_state.href, None)
-            if ended is not None:
-                self._emit(self._ended_notification(ended, rc_state, all_lfdis, now))
+            relayed = self._relayed.pop(rc_state.href, None)
+            if relayed is not None:
+                intervals = rc_state.time_tariff_intervals
+                self._emit(self._ended_notification(relayed[1], intervals, all_lfdis, now))
             return True
         prices = await self._fetch_prices(interval)
         if prices is None:
@@ -291,14 +296,14 @@ class TariffProcessor:
             return False
         notification = self._build_notification(tp_state, rc_state, interval, prices, all_lfdis)
         self._active[rc_state.href] = current
-        self._relayed[rc_state.href] = notification
+        self._relayed[rc_state.href] = (tp_state.discovered_from_fsa_href, notification)
         self._emit(notification)
         return True
 
     @staticmethod
     def _ended_notification(
         ended: ScheduleNotification,
-        rc_state: TariffRateComponentState,
+        intervals: Iterable[TimeTariffInterval1],
         all_lfdis: list[str],
         now: int,
     ) -> ScheduleNotification:
@@ -306,12 +311,12 @@ class TariffProcessor:
 
         The transition is ``completed`` when the interval's effective end has
         passed, else ``cancelled`` (the server cancelled or removed it early).
-        ``current_status`` is the interval's latest EventStatus when the server
+        ``current_status`` is the interval's latest EventStatus when *intervals*
         still lists it.
         """
         transition = "completed" if ended.end is not None and now >= ended.end else "cancelled"
         current_status = ended.current_status
-        for interval in rc_state.time_tariff_intervals:
+        for interval in intervals:
             if interval.m_rid.value.hex() == ended.mrid:
                 status = interval.event_status
                 current_status = status.current_status if status is not None else None

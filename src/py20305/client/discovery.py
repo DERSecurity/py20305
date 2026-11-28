@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
@@ -414,10 +414,14 @@ async def _discover_program(client: Sep2Client, derp: Any, derp_href: str) -> De
     return derp_state
 
 
-async def _discover_rate_component(client: Sep2Client, rc: Any) -> TariffRateComponentState:
+async def _discover_rate_component(
+    client: Sep2Client, rc: Any, previous: TariffRateComponentState | None = None
+) -> TariffRateComponentState:
     """Discover a RateComponent's TimeTariffInterval schedule.
 
-    The caller guarantees ``rc.href`` is set.
+    The caller guarantees ``rc.href`` is set. When the interval list read
+    fails, the schedule from *previous* (the last read of this RateComponent)
+    is kept: a failed read does not show that the intervals were removed.
     """
     rc_state = TariffRateComponentState(rate_component=rc, href=rc.href)
     tti_list_href = _extract_href(rc.time_tariff_interval_list_link)
@@ -431,40 +435,67 @@ async def _discover_rate_component(client: Sep2Client, rc: Any) -> TariffRateCom
                     rc_state.tti_list_subscribable = True
         except Sep2PayloadError as exc:
             logger.warning("Skipping TimeTariffInterval list at %s: %s", tti_list_href, exc)
+            _keep_previous_schedule(rc_state, previous)
         except Exception:
             logger.warning(
                 "Failed to parse TimeTariffInterval list at %s", tti_list_href, exc_info=True
             )
+            _keep_previous_schedule(rc_state, previous)
     return rc_state
 
 
+def _keep_previous_schedule(
+    rc_state: TariffRateComponentState, previous: TariffRateComponentState | None
+) -> None:
+    """Replace *rc_state*'s schedule with the one from *previous*, or empty it."""
+    if previous is None:
+        rc_state.time_tariff_intervals = []
+        return
+    rc_state.time_tariff_intervals = list(previous.time_tariff_intervals)
+    rc_state.tti_list_subscribable = previous.tti_list_subscribable
+
+
 async def _discover_tariff_profile(
-    client: Sep2Client, tp: Any, tp_href: str, fsa_href: str | None
+    client: Sep2Client,
+    tp: Any,
+    tp_href: str,
+    fsa_href: str | None,
+    previous: TariffProfileState | None = None,
 ) -> TariffProfileState:
     """Discover a single TariffProfile's RateComponents and interval schedule.
 
     Prices (ConsumptionTariffInterval) are not fetched here -- they are pulled
     on demand when an interval is processed, via each interval's
     ``consumption_tariff_interval_list_link``.
+
+    *previous* is the last read of this profile. When the RateComponent list
+    read fails, its RateComponents are kept, and each RateComponent whose
+    interval list read fails keeps its previous schedule.
     """
     primacy = tp.primacy.value if tp.primacy is not None else 0
     tp_state = TariffProfileState(
         profile=tp, href=tp_href, primacy=primacy, discovered_from_fsa_href=fsa_href
     )
+    previous_rcs = {rc.href: rc for rc in previous.rate_components} if previous else {}
     rc_list_href = _extract_href(tp.rate_component_list_link)
     if rc_list_href:
         try:
             rc_pages = await client.get_list(rc_list_href, RateComponentList)
+            rate_components: list[TariffRateComponentState] = []
             for rc_page in rc_pages:
                 for rc in rc_page.rate_component:
                     if not rc.href:
                         continue
-                    rc_state = await _discover_rate_component(client, rc)
-                    tp_state.rate_components.append(rc_state)
+                    rate_components.append(
+                        await _discover_rate_component(client, rc, previous_rcs.get(rc.href))
+                    )
+            tp_state.rate_components = rate_components
         except Sep2PayloadError as exc:
             logger.warning("Skipping RateComponent list for tariff %s: %s", tp_href, exc)
+            tp_state.rate_components = list(previous_rcs.values())
         except Exception:
             logger.warning("Failed to parse RateComponent list at %s", rc_list_href, exc_info=True)
+            tp_state.rate_components = list(previous_rcs.values())
     return tp_state
 
 
@@ -473,18 +504,24 @@ async def _discover_tariffs_for_fsa(
     fsa: Any,
     state: DiscoveredState,
     profiles: dict[str, TariffProfileState] | None = None,
-) -> None:
+    previous: Mapping[str, TariffProfileState] | None = None,
+) -> bool:
     """Follow an FSA's ``TariffProfileListLink`` and add its profiles to *profiles*.
 
-    *profiles* defaults to ``state.tariff_profiles``. Opt-in: the caller only
-    invokes this when ``state.pricing_enabled`` is set. A missing link is a
-    no-op (the FSA doesn't advertise pricing).
+    *profiles* defaults to ``state.tariff_profiles``. *previous* holds the
+    last read of each profile, which a failed read of one of its lists keeps
+    (see :func:`_discover_tariff_profile`). Opt-in: the caller only invokes
+    this when ``state.pricing_enabled`` is set. A missing link is a no-op (the
+    FSA doesn't advertise pricing).
+
+    Return False when the TariffProfileList read failed, so the caller cannot
+    tell which profiles the server still serves.
     """
     if profiles is None:
         profiles = state.tariff_profiles
     tp_list_href = _extract_href(fsa.tariff_profile_list_link)
     if not tp_list_href:
-        return
+        return True
     try:
         tp_pages = await client.get_list(tp_list_href, TariffProfileList)
     except Sep2ProtocolError as exc:
@@ -494,11 +531,11 @@ async def _discover_tariffs_for_fsa(
                 tp_list_href,
                 exc.status_code,
             )
-            return
+            return False
         raise
     except Sep2PayloadError as exc:
         logger.warning("Skipping TariffProfileList at %s: %s", tp_list_href, exc)
-        return
+        return False
 
     for tp_page in tp_pages:
         if "tariff" not in state.poll_rates and tp_page.poll_rate is not None:
@@ -513,8 +550,9 @@ async def _discover_tariffs_for_fsa(
             if not tp.href or tp.href in profiles:
                 continue
             profiles[tp.href] = await _discover_tariff_profile(
-                client, tp, tp.href, fsa.href
+                client, tp, tp.href, fsa.href, previous.get(tp.href) if previous else None
             )
+    return True
 
 
 async def _discover_programs_from_pages(
@@ -1332,13 +1370,25 @@ async def refresh_tariffs(client: Sep2Client, state: DiscoveredState) -> None:
     The new tree is built in a separate dict and assigned when the walk
     completes. Readers never see a partly built tree, and a walk that raises
     leaves the previous tree in place.
+
+    Only a successful read removes anything. A list read that fails keeps
+    what the previous tree held below it, so a transient failure does not end
+    a live price.
     """
     if not state.pricing_enabled:
         return
+    previous = state.tariff_profiles
     profiles: dict[str, TariffProfileState] = {}
+    lists_read = True
     for edev_state in list(state.end_devices.values()):
         for fsa in list(edev_state.fsa_list):
-            await _discover_tariffs_for_fsa(client, fsa, state, profiles)
+            if not await _discover_tariffs_for_fsa(client, fsa, state, profiles, previous):
+                lists_read = False
+    if not lists_read:
+        # A TariffProfileList read failed, so a profile missing from this walk
+        # may still be served.
+        for href, tp_state in previous.items():
+            profiles.setdefault(href, tp_state)
     state.tariff_profiles = profiles
 
 

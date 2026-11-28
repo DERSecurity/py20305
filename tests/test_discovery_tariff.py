@@ -12,8 +12,8 @@ from py20305.client.discovery import (
     _discover_tariffs_for_fsa,
     refresh_tariffs,
 )
-from py20305.client.errors import Sep2ProtocolError
-from py20305.client.state import DiscoveredState
+from py20305.client.errors import Sep2PayloadError, Sep2ProtocolError
+from py20305.client.state import DiscoveredState, TariffProfileState, TariffRateComponentState
 from py20305.xml.serialization import from_xml
 
 
@@ -292,3 +292,68 @@ async def test_refresh_tariffs_that_fails_keeps_previous_profiles():
     with pytest.raises(Sep2ProtocolError):
         await refresh_tariffs(client, state)
     assert set(state.tariff_profiles) == {"/tp/old"}
+
+
+def _state_with_live_schedule() -> DiscoveredState:
+    """Return pricing state whose last read listed /tp/1 > /tp/1/rc/1 > one interval."""
+    state = _pricing_state(["/fsa/1"])
+    rc_state = TariffRateComponentState(
+        rate_component=_rate_component("/tp/1/rc/1", "/tp/1/rc/1/tti"),
+        href="/tp/1/rc/1",
+        time_tariff_intervals=[_tti("/tp/1/rc/1/tti/1")],
+        tti_list_href="/tp/1/rc/1/tti",
+    )
+    state.tariff_profiles = {
+        "/tp/1": TariffProfileState(
+            profile=_tariff_profile("/tp/1", "/tp/1/rc"),
+            href="/tp/1",
+            primacy=1,
+            rate_components=[rc_state],
+            discovered_from_fsa_href="/fsa/1",
+        )
+    }
+    return state
+
+
+def _intervals(state: DiscoveredState) -> list[str]:
+    return [
+        tti.href
+        for tp_state in state.tariff_profiles.values()
+        for rc_state in tp_state.rate_components
+        for tti in rc_state.time_tariff_intervals
+    ]
+
+
+@pytest.mark.asyncio
+async def test_refresh_tariffs_keeps_schedule_when_interval_list_read_fails():
+    state = _state_with_live_schedule()
+    client = _MockClient(
+        {
+            "/tp": NS(poll_rate=None, tariff_profile=[_tariff_profile("/tp/1", "/tp/1/rc")]),
+            "/tp/1/rc": NS(rate_component=[_rate_component("/tp/1/rc/1", "/tp/1/rc/1/tti")]),
+            "/tp/1/rc/1/tti": Sep2ProtocolError("server error", status_code=503),
+        }
+    )
+    await refresh_tariffs(client, state)
+    assert _intervals(state) == ["/tp/1/rc/1/tti/1"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_tariffs_keeps_rate_components_when_their_list_read_fails():
+    state = _state_with_live_schedule()
+    client = _MockClient(
+        {
+            "/tp": NS(poll_rate=None, tariff_profile=[_tariff_profile("/tp/1", "/tp/1/rc")]),
+            "/tp/1/rc": Sep2ProtocolError("server error", status_code=503),
+        }
+    )
+    await refresh_tariffs(client, state)
+    assert _intervals(state) == ["/tp/1/rc/1/tti/1"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_tariffs_keeps_profiles_when_profile_list_read_fails():
+    state = _state_with_live_schedule()
+    client = _MockClient({"/tp": Sep2PayloadError("bad body", path="/tp", body_length=0)})
+    await refresh_tariffs(client, state)
+    assert _intervals(state) == ["/tp/1/rc/1/tti/1"]

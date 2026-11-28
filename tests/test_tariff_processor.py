@@ -483,3 +483,45 @@ async def test_process_tariffs_survives_profiles_cleared_during_price_fetch():
     await proc.process_tariffs()
     await _drain(proc)
     assert [n.mrid for _, n in disp.calls] == ["aa"]
+
+
+@pytest.mark.asyncio
+async def test_relays_cancelled_when_rate_component_removed_mid_interval():
+    state = _state([_interval(b"\xaa", 0)])
+    proc, disp, _ = _make(state, [NS(consumption_tariff_interval=[_cti(7)])], now=100)
+    await proc.process_tariffs()
+    await _drain(proc)
+    state.tariff_profiles["/tp/1"].rate_components = []  # the server removed the component
+    await proc.process_tariffs()
+    await _drain(proc)
+
+    assert [(n.mrid, n.transition) for _, n in disp.calls] == [
+        ("aa", "active"),
+        ("aa", "cancelled"),
+    ]
+    assert disp.calls[1][0] == ["11"]
+
+
+@pytest.mark.asyncio
+async def test_removed_tariff_profile_end_uses_its_fsa_clock():
+    # The profile's FSA clock is past the interval's end while the global clock
+    # is not, so the end relay must read the removed profile's own clock.
+    state = _state([_interval(b"\xaa", 0)])
+    state.tariff_profiles["/tp/1"].discovered_from_fsa_href = "/fsa/9"
+    tb = _FakeTimebase(0, per_fsa={"/fsa/9": 100})
+    disp = _FakeDispatcher()
+    proc = TariffProcessor(
+        _FakeHttp([NS(consumption_tariff_interval=[_cti(1)])]), state, disp, timebase=tb
+    )
+    await proc.process_tariffs()
+    await _drain(proc)
+    state.tariff_profiles = {}  # the server removed the profile
+    tb._per_fsa["/fsa/9"] = HOUR + 5
+    tb.t = 100
+    await proc.process_tariffs()
+    await _drain(proc)
+
+    assert [(n.mrid, n.transition) for _, n in disp.calls] == [
+        ("aa", "active"),
+        ("aa", "completed"),
+    ]
