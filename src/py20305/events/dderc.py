@@ -73,7 +73,9 @@ class DdercTracker:
 
         ``content`` is a digest of the default's content. The default is written
         again when it differs from the digest recorded for the same mRID: the
-        server modified the default in place.
+        server modified the default in place. It is also written once when the
+        earlier write recorded no digest, as one restored from an older saved
+        state does, so that the next check has a digest to compare.
         """
         # Cross-program check: if any other program already applied a
         # higher-priority DDERC to the same device, block this one.
@@ -93,7 +95,7 @@ class DdercTracker:
             return False
         if mrid != existing.mrid:
             return True
-        if content is not None and existing.content is not None and content != existing.content:
+        if content is not None and content != existing.content:
             return True
         return modes is not None and existing.modes is not None and not modes <= existing.modes
 

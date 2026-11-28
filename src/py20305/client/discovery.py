@@ -1060,6 +1060,8 @@ async def refresh_der_controls_for_program(
     a poll carries on. ``strict`` raises it instead, for a caller that hands
     the failure back to whoever asked, so the request can be retried. A
     DefaultDERControl the server reports absent (404, 204) is not a failure.
+    A DERControl list that answers 404 keeps the controls held; ``strict``
+    raises that too, since the notified update was not read.
     """
     derp_state = state.der_programs.get(program_href)
     if derp_state is None:
@@ -1115,7 +1117,10 @@ async def refresh_der_controls_for_program(
         except Sep2ListNotFoundError:
             # Not a list served empty: a server restarting can answer 404 for a
             # moment. Keep the controls held. A program the server removed is
-            # dropped by the DERProgram list refresh.
+            # dropped by the DERProgram list refresh. Under ``strict`` the list
+            # was not read, so the caller is told and can retry the request.
+            if strict:
+                raise
             logger.debug(
                 "DERC list at %s not found (HTTP 404) during targeted refresh", derc_list_href
             )

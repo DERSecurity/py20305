@@ -497,6 +497,61 @@ class TestDisappearedEventCancellation:
         await proc.shutdown()
 
     @pytest.mark.asyncio
+    async def test_a_control_a_newer_refresh_restored_during_the_second_read_is_not_cancelled(
+        self, shutdown: asyncio.Event
+    ):
+        """The second read can finish after a targeted refresh stored a newer list
+        that serves the control; the newer list decides."""
+        proc, state, controls, get_list = await self._three_scheduled_events(shutdown, reread=None)
+        stale = DercontrolList(**{"all": 2, "results": 2})
+        stale.dercontrol = [controls[0], controls[2]]
+
+        async def reread_overtaken(*args: object, **kwargs: object) -> list[DercontrolList]:
+            # A targeted refresh lands while this read is in flight.
+            state.der_programs["/derp/1"].der_controls = list(controls)
+            state.der_programs["/derp/1"].der_controls_pages = 1
+            return [stale]
+
+        get_list.side_effect = reread_overtaken
+
+        await proc.process_controls("/derp/1")
+
+        get_list.assert_awaited_once()
+        assert proc._store.get(controls[1].m_rid.value).state == EventState.SCHEDULED
+        await proc.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_a_control_a_refresh_restored_during_an_earlier_cancellation_is_not_cancelled(
+        self, shutdown: asyncio.Event
+    ):
+        """Cancelling one control awaits its responses; a refresh that lands then
+        and serves the next control keeps that control."""
+        now = int(time.time())
+        controls = [self._control(b, now) for b in (0x01, 0x02, 0x03)]
+        state = _setup_state(der_controls=list(controls))
+        http = AsyncMock()
+        http.profile = ServerProfile(base=Edition.E2023)
+        http.post = AsyncMock(return_value=None)
+        proc = EventProcessor(http, state, NullDispatcher(), shutdown)
+        await proc.process_controls("/derp/1")
+
+        derp_state = state.der_programs["/derp/1"]
+        derp_state.der_controls = [controls[0]]
+        derp_state.der_controls_complete = True
+        derp_state.der_controls_pages = 1
+
+        async def refresh_lands(*args: object, **kwargs: object) -> None:
+            derp_state.der_controls = [controls[0], controls[2]]
+
+        http.post.side_effect = refresh_lands
+
+        await proc.process_controls("/derp/1")
+
+        assert proc._store.get(controls[1].m_rid.value).state == EventState.CANCELLED
+        assert proc._store.get(controls[2].m_rid.value).state == EventState.SCHEDULED
+        await proc.shutdown()
+
+    @pytest.mark.asyncio
     async def test_incomplete_fetch_does_not_cancel(self, shutdown: asyncio.Event):
         """A failed or unparseable DERControl fetch leaves the list empty.
 
@@ -1609,6 +1664,44 @@ class TestInitialDderc:
         await proc.process_controls("/derp/1")
         assert dispatcher.apply_default_control.await_count == 1
 
+        await proc.shutdown()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("where", ["element", "attribute"])
+    async def test_dderc_whose_extension_content_changes_under_the_same_mrid_is_written_again(
+        self, shutdown: asyncio.Event, where: str
+    ):
+        """An extension element or attribute the standard does not define can be
+        what a connector reads, so a change to it alone is written again."""
+        from xsdata_pydantic.compat import AnyElement
+
+        qname = "{https://example.com/ns/ext}setting"
+
+        def dderc(value: str) -> DefaultDercontrol:
+            base = DercontrolBase(op_mod_max_lim_w=PerCentControlType(value=5000))
+            if where == "element":
+                base.other_element = [AnyElement(qname=qname, text=value)]
+            else:
+                base.any_attributes = {qname: value}
+            return DefaultDercontrol(m_rid=MRidtype(value=b"\x20" * 16), dercontrol_base=base)
+
+        state = _setup_state(der_controls=[], dderc=dderc("1"))
+        http = AsyncMock()
+        http.profile = ServerProfile(base=Edition.E2023)
+        http.post = AsyncMock(return_value=None)
+        dispatcher = AsyncMock()
+        proc = EventProcessor(http, state, dispatcher, shutdown)
+        await proc.process_controls("/derp/1")
+        assert dispatcher.apply_default_control.await_count == 1
+
+        state.der_programs["/derp/1"].default_dercontrol = dderc("2")
+        await proc.process_controls("/derp/1")
+        assert dispatcher.apply_default_control.await_count == 2
+
+        # A new object with the same extension content is not written again.
+        state.der_programs["/derp/1"].default_dercontrol = dderc("2")
+        await proc.process_controls("/derp/1")
+        assert dispatcher.apply_default_control.await_count == 2
         await proc.shutdown()
 
     @pytest.mark.asyncio

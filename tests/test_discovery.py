@@ -2984,6 +2984,29 @@ async def test_a_der_control_list_served_empty_is_complete():
 
 
 @pytest.mark.asyncio
+async def test_a_strict_targeted_refresh_raises_a_der_control_list_404():
+    """A notification handled strictly is reported failed when its list was not
+    read, so the sender can keep it and retry. The controls held are kept."""
+    now = int(time.time())
+    derc = _make_derc(0x01, start=now - 10, duration=3600)
+    client = _one_program_with_control_list(_der_control_list(derc))
+    state = DiscoveredState()
+    await discover(client, state)  # type: ignore[arg-type]
+
+    client._responses["/derp/1/derc"] = Sep2ListNotFoundError("GET /derp/1/derc: 404")
+    with pytest.raises(Sep2ListNotFoundError):
+        await refresh_der_controls_for_program(
+            client,  # type: ignore[arg-type]
+            state,
+            "/derp/1",
+            strict=True,
+        )
+
+    held = [d.m_rid.value for d in state.der_programs["/derp/1"].der_controls]
+    assert held == [derc.m_rid.value]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("targeted", [False, True], ids=["poll", "targeted"])
 async def test_a_der_control_list_404_does_not_cancel_the_programs_events(targeted: bool):
     """A 404 on a refresh (a server restart, say) keeps the controls held.

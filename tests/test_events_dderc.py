@@ -211,3 +211,14 @@ class TestInitialContent:
         t.record_application(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"old")
         t.record_application(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"b"}), b"new")
         assert t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"new")
+
+    def test_a_default_restored_without_a_digest_is_written_once_when_a_digest_is_given(self):
+        """A default restored from an older saved state has no digest or modes.
+
+        It is written once, then the recorded digest stops further writes.
+        """
+        t = DdercTracker()
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5)
+        assert t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, content=b"new")
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, content=b"new")
+        assert not t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, content=b"new")

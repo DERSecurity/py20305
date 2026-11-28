@@ -14,9 +14,12 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
+from enum import Enum
 from functools import cache, partial
 from typing import Any
+
+from pydantic import BaseModel
 
 from py20305.audit import AuditEmitter
 from py20305.client.discovery import read_der_control_mrids
@@ -44,7 +47,6 @@ from py20305.events.supersession import compared_mode_keys, compute_supersession
 from py20305.events.timers import EventTimerManager
 from py20305.history.events import EventHistory
 from py20305.json_form import (
-    safe_serialize,
     serialize_default_der_control,
     serialize_der_control,
 )
@@ -88,12 +90,44 @@ def _default_content(dderc: DefaultDercontrol) -> bytes:
     is left out: a new version with the same settings needs no write.
     """
     settings = {
-        name: getattr(dderc, name)
+        name: _canonical(getattr(dderc, name))
         for name in type(dderc).model_fields
         if name not in _DEFAULT_BOOKKEEPING_FIELDS
     }
-    text = json.dumps(safe_serialize(settings), sort_keys=True, default=str)
+    text = json.dumps(settings, sort_keys=True)
     return hashlib.sha256(text.encode()).digest()
+
+
+def _canonical(value: Any) -> Any:
+    """Return ``value`` as plain JSON data that keeps every field, for a stable digest.
+
+    The display serializer drops extension elements and attributes, so it
+    cannot be used here. Each model or dataclass carries its type name, so two
+    element types with the same fields do not hash alike. The result does not
+    depend on object identity, so a digest saved by one process matches the
+    digest another process computes for the same default.
+    """
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    if isinstance(value, bytes):
+        return value.hex()
+    if isinstance(value, Enum):
+        return _canonical(value.value)
+    if isinstance(value, BaseModel):
+        names: Iterable[str] = type(value).model_fields
+    elif is_dataclass(value) and not isinstance(value, type):
+        names = [f.name for f in fields(value)]
+    elif isinstance(value, dict):
+        return {str(key): _canonical(item) for key, item in value.items()}
+    elif isinstance(value, list | tuple):
+        return [_canonical(item) for item in value]
+    else:
+        # Decimal, XmlDateTime, QName and the like print their value.
+        return str(value)
+    return {
+        "type": type(value).__qualname__,
+        "fields": {name: _canonical(getattr(value, name)) for name in names},
+    }
 
 
 def _resolve_watts(value: int, multiplier: int) -> int | float:
@@ -525,6 +559,11 @@ class EventProcessor:
                 # Another task can end the event during an await in this loop.
                 if record.state not in (EventState.SCHEDULED, EventState.ACTIVE):
                     continue
+                # A refresh can also replace the program's list during an await
+                # here or in the second read above. Cancel only a control that
+                # the latest complete list still leaves out.
+                if not self._absent_from_current_list(program_href, record.mrid):
+                    continue
                 logger.info(
                     "Event %s removed from program %s while %s -- cancelling (rule p)",
                     record.mrid.hex()[:8],
@@ -563,6 +602,17 @@ class EventProcessor:
         # Per IEEE 2030.5 §10.10, the DefaultDERControl is the baseline
         # operating state and should be active whenever no event overrides it.
         await self._apply_initial_dderc(program_href)
+
+    def _absent_from_current_list(self, program_href: str, mrid: bytes) -> bool:
+        """Return True when the program's current complete DERControl list omits ``mrid``.
+
+        False when the program is gone or its list is incomplete: neither
+        shows that the server removed the control.
+        """
+        current = self._state.der_programs.get(program_href)
+        if current is None or not current.der_controls_complete:
+            return False
+        return all(derc.m_rid.value != mrid for derc in current.der_controls)
 
     def _forget_unstored_no_longer_served(self, program_href: str) -> None:
         """Forget expired and skipped events the program no longer serves.
