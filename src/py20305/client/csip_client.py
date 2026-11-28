@@ -2007,6 +2007,19 @@ class CsipClient:
         # independent); the path heuristics inside _is_control/_is_structural are
         # only the fallback when this subscription isn't tracked.
         resource_type = mgr.resource_type_for(notification.subscription_uri)
+
+        # List/non-list filter: non-list subscriptions should not fire on list
+        # changes. Checked before dedup, so an ignored notification neither
+        # starts a dedup window nor schedules a follow-up re-poll.
+        if not mgr.should_process_notification(
+            notification.subscription_uri, notification.subscribed_resource
+        ):
+            logger.debug(
+                "Ignoring notification (list/non-list filter) for %s",
+                notification.subscribed_resource,
+            )
+            return False
+
         if (
             notification.status == STATUS_DEFAULT
             and not self._is_control(notification.subscribed_resource, resource_type)
@@ -2024,16 +2037,6 @@ class CsipClient:
                 )
             logger.debug(
                 "Deferring duplicate notification for %s", notification.subscribed_resource
-            )
-            return False
-
-        # List/non-list filter: non-list subscriptions should not fire on list changes
-        if not mgr.should_process_notification(
-            notification.subscription_uri, notification.subscribed_resource
-        ):
-            logger.debug(
-                "Ignoring notification (list/non-list filter) for %s",
-                notification.subscribed_resource,
             )
             return False
 
@@ -2444,9 +2447,10 @@ class CsipClient:
                         # rediscovery -- no registration_pins passed here.
                         # discover() reads the tariff tree with no previous state, so
                         # a read that fails there would drop the schedule and the
-                        # boundary timer would relay a false end. Keep the previous
-                        # tree. The tariff poll runs as soon as polling restarts; it
-                        # refreshes the tree and keeps what a failed read misses.
+                        # boundary timer would relay a false end. Re-read the tree
+                        # from the previous one, which keeps what a failed read
+                        # misses. This runs before subscriptions are reconciled, so
+                        # they use the current interval-list links.
                         previous_tariffs = dict(self._state.tariff_profiles)
                         self._state.clear()
                         await discover(
@@ -2455,8 +2459,14 @@ class CsipClient:
                             dcap_path=self._dcap_path,
                             device_filter=self._device_filter,
                         )
+                        if previous_tariffs:
+                            self._state.tariff_profiles = previous_tariffs
+                            previous_tariffs = {}
+                            async with self._tariff_lock:
+                                await refresh_tariffs(self._http, self._state)
                     finally:
                         if previous_tariffs:
+                            # discover() raised: keep the previous tree.
                             self._state.tariff_profiles = previous_tariffs
                         # Always unblock timer callbacks — if discover() failed they will
                         # see empty state (harmless no-ops) rather than hanging forever.

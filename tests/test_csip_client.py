@@ -59,6 +59,41 @@ async def test_rediscovery_keeps_tariff_tree_when_discovery_reads_none(client: C
 
 
 @pytest.mark.asyncio
+async def test_rediscovery_refreshes_tariffs_from_previous_tree_before_reconciling(
+    client: CsipClient,
+):
+    """Rediscovery refreshes the tariff tree from the previous one before reconciling.
+
+    Subscription reconciliation must see the refreshed tree, not the previous one,
+    so a new RateComponent's interval list is subscribed.
+    """
+    old_profile, new_profile = MagicMock(), MagicMock()
+    client._state.tariff_profiles = {"/tp/1": old_profile}
+    seen_by_refresh: list[dict] = []
+    seen_by_reconcile: list[dict] = []
+
+    async def fake_refresh(http, state):
+        seen_by_refresh.append(dict(state.tariff_profiles))
+        state.tariff_profiles = {"/tp/2": new_profile}
+
+    def fake_desired():
+        seen_by_reconcile.append(dict(client._state.tariff_profiles))
+        return set()
+
+    client._subscription_manager = MagicMock(spec=SubscriptionManager)
+    with (
+        patch("py20305.client.csip_client.discover", new_callable=AsyncMock),
+        patch("py20305.client.csip_client.refresh_tariffs", side_effect=fake_refresh),
+        patch.object(client, "_compute_desired_subscriptions", side_effect=fake_desired),
+    ):
+        await client.trigger_rediscovery()
+
+    assert seen_by_refresh == [{"/tp/1": old_profile}]
+    assert seen_by_reconcile == [{"/tp/2": new_profile}]
+    assert client._state.tariff_profiles == {"/tp/2": new_profile}
+
+
+@pytest.mark.asyncio
 async def test_rediscovery_installs_tariff_tree_when_none_was_held(client: CsipClient):
     profile = MagicMock()
 
@@ -1400,6 +1435,23 @@ class TestSuppressedNotificationFollowup:
             with patch("time.time", return_value=stepped_back):
                 await client._handle_notification(notification)
             assert mock_poll.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_filtered_notification_starts_no_dedup_window(self):
+        """A notification the list/non-list filter rejects is not recorded or re-polled."""
+        client = _client_with_short_dedup_window(window=0.05)
+        mgr = client._subscription_manager
+        notification = _make_notification("/edev/1/fsa/1/derp", status=0)
+
+        with (
+            patch.object(mgr, "should_process_notification", return_value=False),
+            patch.object(client, "_do_poll_derp", new_callable=AsyncMock) as mock_poll,
+        ):
+            await client._handle_notification(notification)
+            await client._handle_notification(notification)
+            await asyncio.sleep(0.2)
+        mock_poll.assert_not_awaited()
+        assert mgr.followup_delay("/edev/1/fsa/1/derp") is None
 
     @pytest.mark.asyncio
     async def test_shutdown_cancels_pending_followup(self):
