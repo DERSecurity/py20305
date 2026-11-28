@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -66,6 +67,42 @@ class TestRenewalLoop:
             await asyncio.sleep(0.75)
             assert renewed, "no renewal within one interval of creation"
             assert renewed[0] - created < interval + 0.2
+        finally:
+            shutdown.set()
+            await task
+
+    @pytest.mark.asyncio
+    async def test_subscription_adopted_while_loop_waits_is_renewed_when_due(
+        self, mgr: SubscriptionManager
+    ):
+        """A due subscription added to the store mid-wait is renewed within one check."""
+        interval = 0.48
+        renewed: list[str] = []
+
+        async def record_renewal(uri: str) -> bool:
+            renewed.append(uri)
+            state = mgr._store.get(uri)
+            assert state is not None
+            state.created_at = time.time()
+            return True
+
+        mgr.renew = record_renewal  # type: ignore[method-assign]
+        assert await mgr.subscribe("/edev/1/sub", "/edev/1/derc", "DERControlList")
+        shutdown = asyncio.Event()
+        task = asyncio.create_task(mgr.start_renewal_task(shutdown, interval_seconds=interval))
+        try:
+            await asyncio.sleep(0.05)
+            mgr._store.put(
+                SubscriptionState(
+                    subscription_uri="/sub/adopted",
+                    subscribed_resource="/edev/1/fsa",
+                    notification_uri="https://localhost:10443/notify",
+                    resource_type="FSAList",
+                    created_at=0.0,
+                )
+            )
+            await asyncio.sleep(0.15)
+            assert "/sub/adopted" in renewed
         finally:
             shutdown.set()
             await task

@@ -273,6 +273,9 @@ class CsipClient:
         #: Pending follow-up re-polls for suppressed duplicate notifications,
         #: keyed by subscribed resource. See _schedule_notification_followup().
         self._notification_followups: dict[str, asyncio.Task[None]] = {}
+        #: Every follow-up task until it finishes, including one already routing
+        #: its re-poll, so shutdown can cancel and await it.
+        self._live_followups: set[asyncio.Task[None]] = set()
         #: Serializes simulate/clear/expiry. Without it a timer that has already
         #: begun clearing can finish against a window someone else has since
         #: opened, marking a live simulation recovered.
@@ -2141,10 +2144,13 @@ class CsipClient:
             delay = mgr.followup_delay(subscribed_resource)
             if delay is None:
                 return
-        self._notification_followups[subscribed_resource] = asyncio.create_task(
+        task = asyncio.create_task(
             self._run_notification_followup(subscribed_resource, resource_type, delay),
             name=f"notification-followup:{subscribed_resource}",
         )
+        self._notification_followups[subscribed_resource] = task
+        self._live_followups.add(task)
+        task.add_done_callback(self._live_followups.discard)
 
     async def _run_notification_followup(
         self, subscribed_resource: str, resource_type: str | None, delay: float | None
@@ -2181,8 +2187,9 @@ class CsipClient:
 
     async def _cancel_notification_followups(self) -> None:
         """Cancel the pending follow-up re-polls and wait for them to stop."""
-        tasks = list(self._notification_followups.values())
+        tasks = list(self._live_followups)
         self._notification_followups.clear()
+        self._live_followups.clear()
         for task in tasks:
             task.cancel()
         for task in tasks:

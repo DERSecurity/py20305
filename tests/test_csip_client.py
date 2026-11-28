@@ -1389,6 +1389,35 @@ class TestSuppressedNotificationFollowup:
             assert client._notification_followups == {}
             assert mock_poll.await_count == 1
 
+    @pytest.mark.asyncio
+    async def test_shutdown_cancels_followup_already_routing(self):
+        """Shutdown cancels a follow-up whose re-poll is in flight, and waits for it."""
+        client = _client_with_short_dedup_window(window=0.05)
+        notification = _make_notification("/edev/1/fsa/1/derp", status=0)
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        calls = 0
+
+        async def slow_poll() -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        with patch.object(client, "_do_poll_derp", side_effect=slow_poll):
+            await client._handle_notification(notification)
+            await client._handle_notification(notification)
+            await asyncio.wait_for(started.wait(), timeout=2)
+            assert client._notification_followups == {}
+            await client.shutdown(subscription_cancel_timeout=None, unsubscribe=False)
+            assert cancelled.is_set()
+
 
 class TestComputeDesiredSubscriptions:
     """Tests for _compute_desired_subscriptions() pure function."""
