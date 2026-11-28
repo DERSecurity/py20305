@@ -45,6 +45,32 @@ async def test_connect_calls_discover(client: CsipClient):
 
 
 @pytest.mark.asyncio
+async def test_rediscovery_keeps_tariff_tree_when_discovery_reads_none(client: CsipClient):
+    """A rediscovery whose tariff read fails keeps the previous tariff tree.
+
+    The tariff poll after the rediscovery refreshes it. Dropping it would let the
+    boundary timer relay a false end for a price that is still in force.
+    """
+    profile = MagicMock()
+    client._state.tariff_profiles = {"/tp/1": profile}
+    with patch("py20305.client.csip_client.discover", new_callable=AsyncMock):
+        await client.trigger_rediscovery()
+    assert client._state.tariff_profiles == {"/tp/1": profile}
+
+
+@pytest.mark.asyncio
+async def test_rediscovery_installs_tariff_tree_when_none_was_held(client: CsipClient):
+    profile = MagicMock()
+
+    async def fake_discover(http, state, **kwargs):
+        state.tariff_profiles["/tp/1"] = profile
+
+    with patch("py20305.client.csip_client.discover", side_effect=fake_discover):
+        await client.trigger_rediscovery()
+    assert client._state.tariff_profiles == {"/tp/1": profile}
+
+
+@pytest.mark.asyncio
 async def test_connect_passes_custom_dcap_path():
     """Custom dcap_path is forwarded to discover()."""
     c = CsipClient("https://example.com", dcap_path="/custom/dcap")

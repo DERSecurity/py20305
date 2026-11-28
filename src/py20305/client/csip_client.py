@@ -2442,6 +2442,12 @@ class CsipClient:
                         # Registration PIN verification is a one-shot startup check
                         # (done in connect()), so it's intentionally not repeated on
                         # rediscovery -- no registration_pins passed here.
+                        # discover() reads the tariff tree with no previous state, so
+                        # a read that fails there would drop the schedule and the
+                        # boundary timer would relay a false end. Keep the previous
+                        # tree. The tariff poll runs as soon as polling restarts; it
+                        # refreshes the tree and keeps what a failed read misses.
+                        previous_tariffs = dict(self._state.tariff_profiles)
                         self._state.clear()
                         await discover(
                             self._http,
@@ -2450,6 +2456,8 @@ class CsipClient:
                             device_filter=self._device_filter,
                         )
                     finally:
+                        if previous_tariffs:
+                            self._state.tariff_profiles = previous_tariffs
                         # Always unblock timer callbacks — if discover() failed they will
                         # see empty state (harmless no-ops) rather than hanging forever.
                         self._state_ready.set()
