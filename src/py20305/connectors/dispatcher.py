@@ -12,6 +12,7 @@ import copy
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from py20305.commands import (
@@ -102,6 +103,18 @@ def unused_update_methods(connector_class: type) -> list[str]:
     )
 
 
+
+@dataclass(eq=False)
+class _PendingRelay:
+    """A schedule relay that has not queued its deliveries yet."""
+
+    #: Set once the relay's connectors are resolved.
+    resolved: asyncio.Future[None]
+    #: Set once the relay has queued its deliveries, or failed.
+    queued: asyncio.Future[None]
+    #: The relay groups the relay delivers to, known once ``resolved`` is set.
+    groups: set[object] = field(default_factory=set)
+
 class ConnectorDispatcher:
     """Implements ControlDispatcher protocol using the connector system.
 
@@ -153,6 +166,13 @@ class ConnectorDispatcher:
         # logged once per control for as long as the device stays listed.
         self._missing_connector_reported: set[str] = set()
         self._checked_connector_classes: set[type] = set()
+        #: (relay group, stream) -> the last queued schedule notification
+        #: delivery. Each delivery waits for the one before it, so a connector
+        #: receives a stream's notifications in the order they were relayed.
+        self._relay_tails: dict[tuple[object, str], asyncio.Task[None]] = {}
+        #: Relays of each stream that have not queued their deliveries yet, oldest
+        #: first. A newer relay queues after each one that shares a relay group.
+        self._relays_in_flight: dict[str, list[_PendingRelay]] = {}
 
     @property
     def telemetry(self) -> DeviceTelemetryEmitter | None:
@@ -433,21 +453,30 @@ class ConnectorDispatcher:
 
         refused: list[str] = []
         unimplemented: list[str] = []
+        declined: list[ModeNotSupportedError] = []
         for method_name, params in translations:
             method, reason = self.control_support(connector, method_name)
             if method is not None:
                 logger.debug("  %s.%s(%s)", connector.connector_name, method_name, params)
-                applied = await self._apply_one(
-                    method,
-                    method_name,
-                    params,
-                    lfdi=lfdi,
-                    origin=origin,
-                    kind="control",
-                    label=label,
-                    applied_mrid=derc_mrid,
-                    cause_mrid=derc_mrid,
-                )
+                try:
+                    applied = await self._apply_one(
+                        method,
+                        method_name,
+                        params,
+                        lfdi=lfdi,
+                        origin=origin,
+                        kind="control",
+                        label=label,
+                        applied_mrid=derc_mrid,
+                        cause_mrid=derc_mrid,
+                    )
+                except ModeNotSupportedError as exc:
+                    # The connector found at run time that the device cannot
+                    # take this mode. Skip it like an unimplemented mode so the
+                    # control's other modes are still applied.
+                    unimplemented.append(method_name)
+                    declined.append(exc)
+                    continue
                 if not applied:
                     refused.append(method_name.removeprefix("update_"))
             elif reason == BY_DESIGN:
@@ -475,7 +504,7 @@ class ConnectorDispatcher:
                 f"{origin} may not command {label}: another interface holds the "
                 f"command role, so {', '.join(refused)} was not applied"
             )
-        self._require_an_implemented_mode(connector, label, translations, unimplemented)
+        self._require_an_implemented_mode(connector, label, translations, unimplemented, declined)
 
     async def _apply_one(
         self,
@@ -833,20 +862,26 @@ class ConnectorDispatcher:
         translations = translate_default_controls(dderc, curves)
         logger.debug("Applying DDERC fallback to %s (%d mode(s))", label, len(translations))
         unimplemented: list[str] = []
+        declined: list[ModeNotSupportedError] = []
         for method_name, params in translations:
             method, reason = self.control_support(connector, method_name)
             if method is not None:
-                await self._apply_one(
-                    method,
-                    method_name,
-                    params,
-                    lfdi=lfdi,
-                    origin=origin,
-                    kind="default_control",
-                    label=label,
-                    applied_mrid=dderc_mrid,
-                    cause_mrid=cause_mrid,
-                )
+                try:
+                    await self._apply_one(
+                        method,
+                        method_name,
+                        params,
+                        lfdi=lfdi,
+                        origin=origin,
+                        kind="default_control",
+                        label=label,
+                        applied_mrid=dderc_mrid,
+                        cause_mrid=cause_mrid,
+                    )
+                except ModeNotSupportedError as exc:
+                    # Same as for a DERControl above.
+                    unimplemented.append(method_name)
+                    declined.append(exc)
             elif reason == BY_DESIGN:
                 # Same reasoning as for a DERControl above.
                 unimplemented.append(method_name)
@@ -860,7 +895,7 @@ class ConnectorDispatcher:
                 self._report_unimplemented_mode(
                     connector, lfdi=lfdi, device_href=device_href, method_name=method_name
                 )
-        self._require_an_implemented_mode(connector, label, translations, unimplemented)
+        self._require_an_implemented_mode(connector, label, translations, unimplemented, declined)
 
     @staticmethod
     def _require_an_implemented_mode(
@@ -868,8 +903,13 @@ class ConnectorDispatcher:
         label: str,
         translations: list[tuple[str, dict[str, Any]]],
         unimplemented: list[str],
+        declined: list[ModeNotSupportedError] | None = None,
     ) -> None:
         """Raise when a control had modes to apply and the connector took none.
+
+        ``unimplemented`` holds the modes the connector does not implement and
+        the modes it declined while applying them (``declined`` holds those
+        refusals). A declined mode does not stop the control's other modes.
 
         IEEE 2030.5-2023 §10.10.4.2.1 lets a client "reject or partially act
         upon" a control for its capabilities. Partial action is a control with
@@ -883,9 +923,10 @@ class ConnectorDispatcher:
         """
         if translations and len(unimplemented) == len(translations):
             names = ", ".join(name.removeprefix("update_") for name in unimplemented)
+            reasons = "".join(f"; {exc}" for exc in declined or ())
             raise ModeNotSupportedError(
                 f"{connector.connector_name} for {label} implements none of the modes in "
-                f"this control, so nothing was applied: {names}"
+                f"this control, so nothing was applied: {names}{reasons}"
             )
 
     async def relay_schedule_notification(
@@ -910,12 +951,58 @@ class ConnectorDispatcher:
 
         The de-duped connectors are notified **concurrently** so one slow
         connector can't delay delivery to the others; each call is
-        error-isolated.
+        error-isolated. Each connector receives a stream's notifications one at
+        a time, in the order they were relayed: a delivery starts only after
+        the previous delivery of that stream to the same connector finished.
+        Without this, an older notification still in delivery could finish
+        after a newer one and leave the connector on stale schedule data.
+
+        The order is taken when the relay starts, before its connectors are
+        resolved. Before a relay queues its deliveries, it waits for every older
+        relay of the stream to resolve its connectors, which is immediate once a
+        connector is resolved, and then for each older relay that shares one of
+        its relay groups to queue its own. A slow resolution of an older relay
+        therefore cannot let a newer one reach a shared connector first, even
+        for a different device. Delivery to other relay groups never waits.
         """
+        loop = asyncio.get_running_loop()
+        relay = _PendingRelay(resolved=loop.create_future(), queued=loop.create_future())
+        in_flight = self._relays_in_flight.setdefault(notification.stream, [])
+        earlier = list(in_flight)
+        in_flight.append(relay)
+        tasks: list[asyncio.Task[None]] = []
+        try:
+            targets: list[tuple[object, str, BaseConnector]] = []
+            try:
+                targets = await self._resolve_relay_targets(lfdis, notification)
+            finally:
+                relay.groups = {group for group, _, _ in targets}
+                relay.resolved.set_result(None)
+            for other in earlier:
+                # asyncio.wait does not raise when the other relay failed.
+                await asyncio.wait({other.resolved})
+                if other.groups & relay.groups:
+                    await asyncio.wait({other.queued})
+            tasks = [
+                self._queue_notification(group, lfdi, connector, notification)
+                for group, lfdi, connector in targets
+            ]
+        finally:
+            relay.queued.set_result(None)
+            in_flight.remove(relay)
+            if not in_flight:
+                del self._relays_in_flight[notification.stream]
+        if tasks:
+            await asyncio.gather(*tasks)
+
+    async def _resolve_relay_targets(
+        self, lfdis: list[str], notification: ScheduleNotification
+    ) -> list[tuple[object, str, BaseConnector]]:
+        """Return the de-duplicated ``(group, lfdi, connector)`` targets of a relay."""
         from py20305.diagnostics import report
 
         seen: set[object] = set()
-        targets: list[tuple[str, BaseConnector]] = []
+        targets: list[tuple[object, str, BaseConnector]] = []
         for lfdi in lfdis:
             try:
                 connector = await self._resolve_connector_by_lfdi(lfdi)
@@ -941,12 +1028,41 @@ class ConnectorDispatcher:
             if group in seen:
                 continue
             seen.add(group)
-            targets.append((lfdi, connector))
+            targets.append((group, lfdi, connector))
+        return targets
 
-        if targets:
-            await asyncio.gather(
-                *(self._notify_one(lfdi, connector, notification) for lfdi, connector in targets)
-            )
+    def _queue_notification(
+        self,
+        group: object,
+        lfdi: str,
+        connector: BaseConnector,
+        notification: ScheduleNotification,
+    ) -> asyncio.Task[None]:
+        """Start a delivery that runs after the previous one of its stream to *group*."""
+        key = (group, notification.stream)
+        previous = self._relay_tails.get(key)
+        task = asyncio.create_task(self._notify_after(previous, lfdi, connector, notification))
+        self._relay_tails[key] = task
+
+        def _forget(finished: asyncio.Task[None]) -> None:
+            if self._relay_tails.get(key) is finished:
+                del self._relay_tails[key]
+
+        task.add_done_callback(_forget)
+        return task
+
+    async def _notify_after(
+        self,
+        previous: asyncio.Task[None] | None,
+        lfdi: str,
+        connector: BaseConnector,
+        notification: ScheduleNotification,
+    ) -> None:
+        """Wait for *previous* to finish, however it ends, then deliver *notification*."""
+        if previous is not None:
+            # asyncio.wait does not raise when previous failed or was cancelled.
+            await asyncio.wait({previous})
+        await self._notify_one(lfdi, connector, notification)
 
     async def _notify_one(
         self,

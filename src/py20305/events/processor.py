@@ -9,21 +9,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
-from dataclasses import replace
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Iterator, Sequence
+from dataclasses import fields, is_dataclass, replace
+from enum import Enum
 from functools import cache, partial
 from typing import Any
 
+from pydantic import BaseModel
+
 from py20305.audit import AuditEmitter
+from py20305.client.discovery import read_der_control_mrids
 from py20305.client.http import Sep2Client
 from py20305.client.state import DerProgramState, DiscoveredState
 from py20305.client.timebase import ServerTimebase
 from py20305.commands import CommandOrigin
 from py20305.connectors.base import ScheduleNotification
 from py20305.connectors.control_errors import DeviceNotConfiguredError, ModeNotSupportedError
+from py20305.connectors.modes import DEFAULT_CONTROL_ELEMENTS
 from py20305.events.active_modes import ActiveModeTracker
 from py20305.events.comms_loss import CommsLossState
 from py20305.events.dderc import DdercTracker
@@ -46,7 +52,11 @@ from py20305.json_form import (
     serialize_der_control,
 )
 from py20305.models.csipaus.elements import DOE_LIMIT_NAMES, doe_element_name, doe_limits
-from py20305.models.sep.sep import DefaultDercontrol, Dercontrol1
+from py20305.models.sep.sep import (
+    DefaultDercontrol,
+    Dercontrol1,
+    RespondableSubscribableIdentifiedObject,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +73,62 @@ _DOE_ENVELOPE_NAMES = tuple(sorted(DOE_LIMIT_NAMES))
 #: reported rejected while its apply keeps running under the connector's own
 #: deadline, so the control still reaches it.
 ACTIVATION_DISPATCH_DEADLINE = 5.0
+
+#: DefaultDERControl fields left out of its content digest: identity and
+#: bookkeeping, which do not change what the device is told to do. Extension
+#: content (``other_element``, ``any_attributes``) stays in.
+_DEFAULT_BOOKKEEPING_FIELDS = (
+    frozenset(RespondableSubscribableIdentifiedObject.model_fields) | {"updated_time"}
+) - {"other_element", "any_attributes"}
+
+
+def _default_content(dderc: DefaultDercontrol) -> bytes:
+    """Return a digest of the settings a DefaultDERControl tells the device to use.
+
+    A server that modifies a default keeps its mRID and increments its version
+    (IEEE 2030.5-2023 VersionType), so the mRID cannot tell the tracker that the
+    device needs the default written again. The digest can. The version itself
+    is left out: a new version with the same settings needs no write.
+    """
+    settings = {
+        name: _canonical(getattr(dderc, name))
+        for name in type(dderc).model_fields
+        if name not in _DEFAULT_BOOKKEEPING_FIELDS
+    }
+    text = json.dumps(settings, sort_keys=True)
+    return hashlib.sha256(text.encode()).digest()
+
+
+def _canonical(value: Any) -> Any:
+    """Return ``value`` as plain JSON data that keeps every field, for a stable digest.
+
+    The display serializer drops extension elements and attributes, so it
+    cannot be used here. Each model or dataclass carries its type name, so two
+    element types with the same fields do not hash alike. The result does not
+    depend on object identity, so a digest saved by one process matches the
+    digest another process computes for the same default.
+    """
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    if isinstance(value, bytes):
+        return value.hex()
+    if isinstance(value, Enum):
+        return _canonical(value.value)
+    if isinstance(value, BaseModel):
+        names: Iterable[str] = type(value).model_fields
+    elif is_dataclass(value) and not isinstance(value, type):
+        names = [f.name for f in fields(value)]
+    elif isinstance(value, dict):
+        return {str(key): _canonical(item) for key, item in value.items()}
+    elif isinstance(value, list | tuple):
+        return [_canonical(item) for item in value]
+    else:
+        # Decimal, XmlDateTime, QName and the like print their value.
+        return str(value)
+    return {
+        "type": type(value).__qualname__,
+        "fields": {name: _canonical(getattr(value, name)) for name in names},
+    }
 
 
 def _resolve_watts(value: int, multiplier: int) -> int | float:
@@ -465,19 +531,39 @@ class EventProcessor:
         # snapshot would cancel every live event on one transient error.
         if derp_state.der_controls_complete:
             served = {derc.m_rid.value for derc in derp_state.der_controls}
-            for record in self._store.all_active_states():
-                if record.program_href != program_href or record.mrid in served:
+            # "before the end of their Effective Scheduled Period" is part of
+            # the rule, not a detail: a server may drop an event once it is
+            # over, and such an event completed rather than being cancelled.
+            # The record can still be ACTIVE here because _on_completion blocks
+            # on _state_ready for the length of a rediscovery, and a rediscovery
+            # ends by refreshing the list and calling this method -- cancelling
+            # would report status 6 for an event that ran its course and
+            # suppress the status 3 the blocked completion still owes.
+            removed = [
+                record
+                for record in self._store.all_active_states()
+                if record.program_href == program_href
+                and record.mrid not in served
+                and now < record.end
+            ]
+            if removed and derp_state.der_controls_pages > 1:
+                # A server that drops or adds a control between two page reads
+                # shifts the later pages, and the read can miss a control the
+                # server still serves. Cancellation is final, so the list is
+                # read again now and only a control missing from both reads is
+                # cancelled. A failed second read cancels nothing this pass.
+                reread = await read_der_control_mrids(self._http, derp_state)
+                if self._closed:
+                    return
+                removed = [] if reread is None else [r for r in removed if r.mrid not in reread]
+            for record in removed:
+                # Another task can end the event during an await in this loop.
+                if record.state not in (EventState.SCHEDULED, EventState.ACTIVE):
                     continue
-                # "before the end of their Effective Scheduled Period" is part
-                # of the rule, not a detail: a server may drop an event once it
-                # is over, and such an event completed rather than being
-                # cancelled. The record can still be ACTIVE here because
-                # _on_completion blocks on _state_ready for the length of a
-                # rediscovery, and a rediscovery ends by refreshing the list and
-                # calling this method -- cancelling would report status 6 for an
-                # event that ran its course and suppress the status 3 the
-                # blocked completion still owes.
-                if now >= record.end:
+                # A refresh can also replace the program's list during an await
+                # here or in the second read above. Cancel only a control that
+                # the latest complete list still leaves out.
+                if not self._absent_from_current_list(program_href, record.mrid):
                     continue
                 logger.info(
                     "Event %s removed from program %s while %s -- cancelling (rule p)",
@@ -517,6 +603,17 @@ class EventProcessor:
         # Per IEEE 2030.5 §10.10, the DefaultDERControl is the baseline
         # operating state and should be active whenever no event overrides it.
         await self._apply_initial_dderc(program_href)
+
+    def _absent_from_current_list(self, program_href: str, mrid: bytes) -> bool:
+        """Return True when the program's current complete DERControl list omits ``mrid``.
+
+        False when the program is gone or its list is incomplete: neither
+        shows that the server removed the control.
+        """
+        current = self._state.der_programs.get(program_href)
+        if current is None or not current.der_controls_complete:
+            return False
+        return all(derc.m_rid.value != mrid for derc in current.der_controls)
 
     def _forget_unstored_no_longer_served(self, program_href: str) -> None:
         """Forget expired and skipped events the program no longer serves.
@@ -561,6 +658,27 @@ class EventProcessor:
             logger.info(
                 "Cancelled %d event(s) from removed program %s", cancelled_count, program_href
             )
+
+    async def release_cancelled_program(self, program_href: str) -> None:
+        """Release the control that events cancelled by :meth:`cancel_program` still hold.
+
+        Cancelling an event does not touch the device: the registration of the
+        modes it set stays until they are released. For a program that was
+        removed those modes would stay on every device for good, since no end
+        of the event is left to release them. Each such event releases them as
+        an ended event does: modes no default carries are disabled, and the
+        default that now governs the device is applied. Call it after the
+        program has left the discovered state, so its own default is not
+        chosen. A device the event never registered on is untouched.
+        """
+        for record in self._store.by_state(EventState.CANCELLED):
+            if record.program_href != program_href or record.opted_out:
+                continue
+            if not self._mode_tracker.devices_of(record.mrid):
+                continue
+            await self._apply_dderc_fallback(record)
+            if self._closed:
+                return
 
     async def shutdown(self) -> None:
         """Cancel all event timers + in-flight background tasks and mark closed."""
@@ -1023,7 +1141,9 @@ class EventProcessor:
             record.ended_devices |= group
             if not set(record.device_windows) <= record.ended_devices:
                 logger.info("Event %s: ended on %d device(s)", mrid_short, len(group))
-                audience = (record.applied_devices - record.superseded_devices) & group
+                audience = (
+                    record.applied_devices - record.superseded_devices - record.withdrawn_devices
+                ) & group
                 if audience:
                     await self._post_response_for_devices(
                         record.derc, ResponseCode.COMPLETED, audience
@@ -1088,17 +1208,75 @@ class EventProcessor:
             )
             return
 
-        audience = record.applied_devices - record.superseded_devices - (exclude or set())
+        audience = (
+            record.applied_devices
+            - record.superseded_devices
+            - record.withdrawn_devices
+            - (exclude or set())
+        )
         if not audience:
             logger.info(
-                "Event %s: no device was running it (%d rejected, %d superseded); posting no %s",
+                "Event %s: no device was running it "
+                "(%d rejected, %d superseded or withdrawn); posting no %s",
                 mrid_short,
                 len(record.rejected_devices),
-                len(record.superseded_devices),
+                len(record.superseded_devices) + len(record.withdrawn_devices),
                 code.name,
             )
             return
         await self._post_response_for_devices(record.derc, code, audience)
+
+    async def release_withdrawn_devices(self, withdrawn: Iterable[tuple[str, str]]) -> None:
+        """End the control running events hold on devices withdrawn from their programs.
+
+        ``withdrawn`` holds ``(program_href, device_href)`` pairs the discovery
+        refresh dropped from the device mapping. IEEE 2030.5-2023 §8.8.3 has a
+        client act on the events of the function set assignments it is in, so a
+        device no longer assigned to a program stops being governed by that
+        program's events when the client learns of it. Each event the device
+        was registered on releases its modes there, as at the end of the event:
+        modes the device's remaining defaults do not carry are disabled, and the
+        default that now governs the device is applied. The event keeps running
+        on its other devices. The standard defines no response status for a
+        withdrawal, so none is posted for the device.
+
+        Under a group lookup a program's control reaches its whole group
+        whichever server-side device was withdrawn, so nothing is released until
+        the event ends.
+        """
+        by_program: dict[str, set[str]] = {}
+        for program_href, dev_href in withdrawn:
+            by_program.setdefault(program_href, set()).add(dev_href)
+        if not by_program:
+            return
+        for record in self._store.by_state(EventState.ACTIVE):
+            candidates = by_program.get(record.program_href)
+            if not candidates or record.opted_out:
+                continue
+            # A device mapped to the program again is not withdrawn any more.
+            mapped = set(self._unique_devices(record.program_href))
+            running = (candidates & self._mode_tracker.devices_of(record.mrid)) - mapped
+            if not running:
+                continue
+            if self._group_local_lfdis(record.program_href) is not None:
+                logger.debug(
+                    "Event %s: program %s uses a group lookup; its control on withdrawn "
+                    "device(s) %s is released when the event ends",
+                    record.mrid.hex()[:8],
+                    record.program_href,
+                    sorted(running),
+                )
+                continue
+            logger.info(
+                "Event %s: ending its control on %s, withdrawn from program %s",
+                record.mrid.hex()[:8],
+                ", ".join(sorted(running)),
+                record.program_href,
+            )
+            record.withdrawn_devices |= running
+            await self._apply_dderc_fallback(record, only=running)
+            if self._closed:
+                return
 
     async def _run_supersession(self) -> None:
         """Run supersession algorithm and apply transitions.
@@ -1882,6 +2060,7 @@ class EventProcessor:
                     "applied": dev_href in record.applied_devices,
                     "rejected": dev_href in record.rejected_devices,
                     "superseded": dev_href in record.superseded_devices,
+                    "withdrawn": dev_href in record.withdrawn_devices,
                     "superseded_modes": sorted(modes) if modes is not None else None,
                     "opted_out": record.opted_out,
                     "fallback_at": (
@@ -1897,8 +2076,14 @@ class EventProcessor:
             "lfdi": lfdi.hex(),
             "events": events,
             "defaults": [
-                {"program_href": path, "mrid": mrid.hex(), "primacy": primacy}
-                for path, mrid, primacy in self._dderc_tracker.entries_for(lfdi)
+                {
+                    "program_href": path,
+                    "mrid": mrid.hex(),
+                    "primacy": primacy,
+                    "content": content.hex() if content is not None else None,
+                    "modes": sorted(modes) if modes is not None else None,
+                }
+                for path, mrid, primacy, content, modes in self._dderc_tracker.entries_for(lfdi)
             ],
             "comms_loss": {
                 "active": self._comms_loss.active,
@@ -2046,8 +2231,17 @@ class EventProcessor:
             for entry in snapshot.get("events", []):
                 self._merge_event(dev_href, entry)
             for entry in snapshot.get("defaults", []):
+                content = entry.get("content")
+                # A snapshot from an older release has no modes. The default is
+                # then written once more so its modes are recorded.
+                modes = entry.get("modes")
                 self._dderc_tracker.record_application(
-                    lfdi, entry["program_href"], bytes.fromhex(entry["mrid"]), entry["primacy"]
+                    lfdi,
+                    entry["program_href"],
+                    bytes.fromhex(entry["mrid"]),
+                    entry["primacy"],
+                    frozenset(modes) if modes is not None else None,
+                    bytes.fromhex(content) if content else None,
                 )
             resume_after = snapshot.get("comms_loss", {}).get("resume_after")
             if resume_after is not None:
@@ -2133,13 +2327,18 @@ class EventProcessor:
             record.rejected_devices.add(dev_href)
         if entry["superseded"]:
             record.superseded_devices.add(dev_href)
+        withdrawn = bool(entry.get("withdrawn"))
+        if withdrawn:
+            record.withdrawn_devices.add(dev_href)
         if entry.get("superseded_modes") is not None:
             held = record.superseded_modes.get(dev_href, frozenset())
             record.superseded_modes[dev_href] = held | frozenset(entry["superseded_modes"])
         running = record.state == EventState.ACTIVE and not record.opted_out
-        if running and entry["applied"] and not entry["opted_out"]:
+        if running and entry["applied"] and not entry["opted_out"] and not withdrawn:
             # Registered even when superseded on the device, as dispatch leaves
-            # it: the tracker subtracts the modes other events cover.
+            # it: the tracker subtracts the modes other events cover. A device
+            # withdrawn from the program had the event's modes released, so
+            # they are not registered again.
             modes = get_active_mode_names(record.derc.dercontrol_base)
             self._mode_tracker.register(dev_href, mrid, modes)
 
@@ -2311,6 +2510,7 @@ class EventProcessor:
             record.applied_devices -= released
             record.rejected_devices -= released
             record.superseded_devices -= released
+            record.withdrawn_devices -= released
             record.started_devices -= released
             record.ended_devices -= released
             for dev_href in released:
@@ -2371,7 +2571,7 @@ class EventProcessor:
         record: EventRecord,
         *,
         clear_if_no_dderc: bool = False,
-        only: set[str] | None = None,
+        only: Collection[str] | None = None,
         exclude: set[str] | None = None,
     ) -> None:
         """Apply per-mode DDERC fallback for modes released by the completing event.
@@ -2381,18 +2581,30 @@ class EventProcessor:
         event get DDERC applied. If no modes were tracked (empty DercontrolBase),
         fall back to checking whether other active events cover the device.
 
+        The devices are the program's current devices and every device the
+        event is still registered on. A device withdrawn from the program while
+        the event ran is only in the second group, and it still holds the
+        event's modes until they are released here.
+
         ``clear_if_no_dderc`` is the comms-loss opt-out failsafe: a device
         with no DDERC on any program is dispatched a connector clear instead of
         being left untouched. Opted-out events (``record.opted_out``) are ignored
         when deciding whether another active event still covers a device, so
         opting out every active event reverts the device to its planning limit.
 
-        ``only`` limits the fallback to those devices, whose own window ended;
-        ``exclude`` leaves out devices that fell back already.
+        ``only`` limits the fallback to those devices: devices whose own window
+        ended, or devices withdrawn from the program. The event keeps running on
+        the others. ``exclude`` leaves out devices that fell back already.
         """
+        candidates = dict.fromkeys(
+            [
+                *self._unique_devices(record.program_href),
+                *sorted(self._mode_tracker.devices_of(record.mrid)),
+            ]
+        )
         all_devices = [
             d
-            for d in self._unique_devices(record.program_href)
+            for d in candidates
             if (only is None or d in only) and (exclude is None or d not in exclude)
         ]
         # Asked in the vocabulary the supersession answered in. ``superseded_modes``
@@ -2444,10 +2656,14 @@ class EventProcessor:
         if not needs_fallback:
             return
 
-        # For each device, find the highest-priority program with a DDERC.
-        # A shared device may belong to multiple programs; on event completion,
-        # it should revert to the best (lowest primacy number) DDERC available.
-        dderc_targets: list[tuple[str, bytes, DerProgramState, DefaultDercontrol]] = []
+        # Each device gets its default mode by mode (IEEE 2030.5-2023
+        # §10.10.4.2.1): a mode comes from the default of the lowest-primacy
+        # program that names it. The lowest-primacy default is always sent, as
+        # one default always was; a default of another program is sent only
+        # for the modes it supplies. Each target: device href, LFDI, program,
+        # the default as sent, and the content digest of the program's whole
+        # default.
+        dderc_targets: list[tuple[str, bytes, DerProgramState, DefaultDercontrol, bytes]] = []
         # Modes the ended event set that the default does not carry. The
         # default only writes the modes it names, so these would stay in
         # effect on the device unless they are disabled here.
@@ -2458,9 +2674,9 @@ class EventProcessor:
             lfdi = self._get_device_lfdi(dev_href)
             if lfdi is None:
                 continue
-            best = self._best_dderc_program_for_device(dev_href)
+            selection = self._default_modes_by_program(dev_href)
             released = released_modes.get(dev_href, frozenset())
-            if best is None:
+            if not selection:
                 if clear_if_no_dderc:
                     clear_targets.append((dev_href, lfdi))
                 elif released:
@@ -2477,47 +2693,64 @@ class EventProcessor:
                         dev_href,
                     )
                 continue
-            dderc = best.default_dercontrol
-            assert dderc is not None  # guaranteed by _best_dderc_program_for_device
-            carried = get_active_mode_names(dderc.dercontrol_base)
-            # A default is the baseline for the modes no event is controlling,
-            # and this project does not let it override one. The default is
-            # written whole, so where it names a mode an event that is still
-            # running holds, applying it would take that mode from the event
-            # that owns it. Withhold it there and disable what this event
-            # released instead: the event still holding the device keeps what
-            # is its, and its own end brings the default back for everything at
-            # once. Recorded as a decision rather than quoted from the standard
-            # -- see the note on `_modes_running_in`.
-            # The default belongs to ``best.href``, which need not be the ending
-            # event's program: under a group lookup it fans out to *that*
-            # program's local devices, so that is what the write reaches.
-            held = self._modes_running_in(self._reach_of(best.href, [dev_href]), active_events)
-            taken = carried & held
-            if taken:
-                logger.debug(
-                    "Event %s: sending the default for %s without %s, which "
-                    "another running event is controlling",
-                    record.mrid.hex()[:8],
-                    dev_href,
-                    sorted(taken),
+            written_on_device: set[str] = set()
+            for rank, (program, supplied) in enumerate(selection):
+                if rank > 0 and not supplied:
+                    continue
+                default = program.default_dercontrol
+                assert default is not None  # guaranteed by _default_modes_by_program
+                carried = get_active_mode_names(default.dercontrol_base)
+                # A default is the baseline for the modes no event is controlling,
+                # and this project does not let it override one. The default is
+                # written whole, so where it names a mode an event that is still
+                # running holds, applying it would take that mode from the event
+                # that owns it. Withhold it there and disable what this event
+                # released instead: the event still holding the device keeps what
+                # is its, and its own end brings the default back for everything at
+                # once. Recorded as a decision rather than quoted from the standard
+                # -- see the note on `_modes_running_in`.
+                # The default belongs to ``program.href``, which need not be the
+                # ending event's program: under a group lookup it fans out to *that*
+                # program's local devices, so that is what the write reaches.
+                held = self._modes_running_in(
+                    self._reach_of(program.href, [dev_href]), active_events
                 )
-            # Taken here rather than in the dispatch loop below, which is still
-            # before any await: a refresh during dispatch can replace the
-            # program's default, and recording the replacement would have the
-            # next pass skip a default the device never received.
-            effective = self._default_without(dderc, taken) if taken else dderc
-            written = carried - taken
-            default_modes |= written
-            uncovered = released - written
+                outranked = carried - supplied
+                running = supplied & held
+                if running:
+                    logger.debug(
+                        "Event %s: sending the default for %s without %s, which "
+                        "another running event is controlling",
+                        record.mrid.hex()[:8],
+                        dev_href,
+                        sorted(running),
+                    )
+                # Taken here rather than in the dispatch loop below, which is still
+                # before any await: a refresh during dispatch can replace the
+                # program's default, and recording the replacement would have the
+                # next pass skip a default the device never received.
+                taken = frozenset(outranked | running)
+                effective = (
+                    self._default_without(default, taken, settings=rank > 0)
+                    if taken or rank > 0
+                    else default
+                )
+                written = carried - taken
+                written_on_device |= written
+                # Nothing left to send only when the default had modes and every one
+                # of them is being controlled. A default that names nothing still
+                # goes out: it always did, and masking cannot have emptied it.
+                emptied = bool(carried) and not written
+                if not emptied and self._dderc_tracker.should_apply(
+                    lfdi, program.href, program.primacy
+                ):
+                    dderc_targets.append(
+                        (dev_href, lfdi, program, effective, _default_content(default))
+                    )
+            default_modes |= written_on_device
+            uncovered = released - written_on_device
             if uncovered:
                 withdraw_targets.append((dev_href, uncovered))
-            # Nothing left to send only when the default had modes and every one
-            # of them is being controlled. A default that names nothing still
-            # goes out: it always did, and masking cannot have emptied it.
-            emptied = bool(carried) and not written
-            if not emptied and self._dderc_tracker.should_apply(lfdi, best.href, best.primacy):
-                dderc_targets.append((dev_href, lfdi, best, effective))
 
         # Dispatch DDERC in parallel, then update tracker for successes.
         # With a group lookup supplied, each server-side EDev resolves
@@ -2525,15 +2758,18 @@ class EventProcessor:
         # Cache the lookup per target so a mid-await groups rebuild can't
         # change the fan-out width between the build and attribution loops.
         if dderc_targets:
-            plans: list[tuple[str, bytes, DerProgramState, list[str] | None, DefaultDercontrol]] = [
+            plans: list[
+                tuple[str, bytes, DerProgramState, list[str] | None, DefaultDercontrol, bytes]
+            ] = [
                 (
                     dev_href,
                     lfdi,
                     best_prog,
                     self._group_local_lfdis(best_prog.href),
                     effective,
+                    content,
                 )
-                for dev_href, lfdi, best_prog, effective in dderc_targets
+                for dev_href, lfdi, best_prog, effective, content in dderc_targets
             ]
             # Both reasons land on the same DDERC write, and they read very
             # differently in an audit trail: "an event ended so the default came
@@ -2544,7 +2780,7 @@ class EventProcessor:
                 CommandOrigin.COMMS_LOSS if self._comms_loss.active else CommandOrigin.DDERC_REAPPLY
             )
             coros: list[Coroutine[Any, Any, None]] = []
-            for dev_href, _, best_prog, local_lfdis, dderc in plans:
+            for dev_href, _, best_prog, local_lfdis, dderc, _content in plans:
                 if local_lfdis is not None:
                     coros.extend(
                         self._dispatcher.apply_default_control_by_lfdi(
@@ -2572,7 +2808,7 @@ class EventProcessor:
             # per dderc_target); collapse per-fan-out results down to one
             # success per target so the tracker isn't double-recorded.
             idx = 0
-            for dev_href, lfdi, best_prog, local_lfdis, dderc in plans:
+            for dev_href, lfdi, best_prog, local_lfdis, dderc, content in plans:
                 n = len(local_lfdis) if local_lfdis is not None else 1
                 target_results = results[idx : idx + n]
                 idx += n
@@ -2599,6 +2835,7 @@ class EventProcessor:
                         dderc.m_rid.value,
                         best_prog.primacy,
                         get_active_mode_names(dderc.dercontrol_base),
+                        content,
                     )
 
         if withdraw_targets:
@@ -2733,12 +2970,13 @@ class EventProcessor:
                     active_devices.add(d)
 
         dderc_mrid = derp_state.default_dercontrol.m_rid.value
+        dderc_content = _default_content(derp_state.default_dercontrol)
         carried = get_active_mode_names(derp_state.default_dercontrol.dercontrol_base)
 
         # Each target is sent the default without the modes that something
         # else governs on it (IEEE 2030.5-2023 §10.10.4.2.1): the modes a
         # running event holds where the write lands, and the modes the default
-        # of a higher-priority program names. A device with neither gets the
+        # of a higher-priority program supplies. A device with neither gets the
         # whole default. Under a group lookup the write reaches the program's
         # local devices whichever server-side device it was decided for, so every
         # target resolves to the same reach and the same held modes.
@@ -2749,7 +2987,12 @@ class EventProcessor:
                 continue
 
             held = self._modes_running_in(self._reach_of(program_href, [dev_href]), active_events)
-            taken = carried & (held | self._higher_priority_default_modes(dev_href, derp_state))
+            selection = self._default_modes_by_program(dev_href)
+            supplied = {p.href: modes for p, modes in selection}
+            # The lowest-primacy default also carries the settings that are not
+            # modes; a default beside it supplies only modes.
+            lead = not selection or selection[0][0].href == program_href
+            taken = (carried - supplied.get(program_href, carried)) | (carried & held)
             written = carried - taken
             if carried and not written:
                 logger.debug(
@@ -2760,7 +3003,7 @@ class EventProcessor:
                 continue
 
             if not self._dderc_tracker.should_apply_initial(
-                lfdi, program_href, dderc_mrid, derp_state.primacy, written
+                lfdi, program_href, dderc_mrid, derp_state.primacy, written, dderc_content
             ):
                 logger.debug(
                     "Initial DDERC skip %s: tracker blocked for %s (primacy=%d)",
@@ -2784,8 +3027,8 @@ class EventProcessor:
                     sorted(taken),
                 )
             effective = (
-                self._default_without(derp_state.default_dercontrol, taken)
-                if taken
+                self._default_without(derp_state.default_dercontrol, taken, settings=not lead)
+                if taken or not lead
                 else derp_state.default_dercontrol
             )
             targets.append((dev_href, lfdi, effective, written))
@@ -2829,33 +3072,40 @@ class EventProcessor:
                 # default back: the fallback checks primacy, and the program is
                 # the same.
                 self._dderc_tracker.record_application(
-                    lfdi, program_href, dderc_mrid, derp_state.primacy, written
+                    lfdi, program_href, dderc_mrid, derp_state.primacy, written, dderc_content
                 )
 
-    def _higher_priority_default_modes(
-        self, dev_href: str, program: DerProgramState
-    ) -> frozenset[str]:
-        """The modes named by the default of a program that outranks ``program`` on a device.
+    def _default_modes_by_program(
+        self, dev_href: str
+    ) -> list[tuple[DerProgramState, frozenset[str]]]:
+        """Return each program whose default applies to a device, with the modes it supplies.
 
-        IEEE 2030.5-2023 §10.10.4.2.1 gives a mode with no active control to the
-        default of the program with the lowest primacy that contains it, so a
-        default does not write a mode that a lower-numbered program's default
-        names. Read from the programs as they stand, not from what was written
-        before: the record of earlier writes is cleared when an event arrives,
-        and says nothing about precedence.
+        IEEE 2030.5-2023 §10.10.4.2.1: a mode no active control holds is managed
+        by the default of the program with the lowest primacy that contains it.
+        The programs come in that order, and each supplies the modes of its
+        default that no program before it names. The first program is the one
+        with the lowest primacy; programs of equal primacy rank in discovery
+        order, so a mode two of them name has one source. Read from the programs
+        as they stand, not from what was written before: the record of earlier
+        writes is cleared when an event arrives and says nothing about
+        precedence. Both the initial pass and the end-of-event fallback ask this,
+        so the two cannot choose differently.
         """
-        modes: set[str] = set()
-        for other_href in self._state.device_mapping.device_to_programs.get(dev_href, []):
-            other = self._state.der_programs.get(other_href)
-            if (
-                other is None
-                or other.href == program.href
-                or other.default_dercontrol is None
-                or other.primacy >= program.primacy
-            ):
-                continue
-            modes |= get_active_mode_names(other.default_dercontrol.dercontrol_base)
-        return frozenset(modes)
+        ranked: list[tuple[int, int, DerProgramState]] = []
+        programs = self._state.device_mapping.device_to_programs.get(dev_href, [])
+        for index, program_href in enumerate(dict.fromkeys(programs)):
+            program = self._state.der_programs.get(program_href)
+            if program is not None and program.default_dercontrol is not None:
+                ranked.append((program.primacy, index, program))
+        ranked.sort(key=lambda entry: entry[:2])
+        claimed: set[str] = set()
+        selection: list[tuple[DerProgramState, frozenset[str]]] = []
+        for _primacy, _index, program in ranked:
+            assert program.default_dercontrol is not None
+            carried = get_active_mode_names(program.default_dercontrol.dercontrol_base)
+            selection.append((program, frozenset(carried - claimed)))
+            claimed |= carried
+        return selection
 
     @staticmethod
     def _default_control_failure(results: Sequence[object]) -> Exception | None:
@@ -2874,8 +3124,14 @@ class EventProcessor:
         return None
 
     @staticmethod
-    def _default_without(dderc: DefaultDercontrol, modes: frozenset[str]) -> DefaultDercontrol:
+    def _default_without(
+        dderc: DefaultDercontrol, modes: frozenset[str], *, settings: bool = False
+    ) -> DefaultDercontrol:
         """The default with ``modes`` taken out of it.
+
+        ``settings`` also takes out the settings that are not modes (``setGradW``
+        and the enter-service settings). A default sent beside one of lower
+        primacy leaves those to it.
 
         A default is written whole, so the only way to let it set the modes no
         event is controlling without disturbing the ones an event is, is to
@@ -2892,7 +3148,10 @@ class EventProcessor:
         ]
         if len(kept) != len(base.other_element or []):
             cleared["other_element"] = kept
-        return dderc.model_copy(update={"dercontrol_base": base.model_copy(update=cleared)})
+        update: dict[str, Any] = {"dercontrol_base": base.model_copy(update=cleared)}
+        if settings:
+            update.update({element.field: None for element in DEFAULT_CONTROL_ELEMENTS})
+        return dderc.model_copy(update=update)
 
     def _reach_of(self, program_href: str, devices: Sequence[str]) -> frozenset[str]:
         """What a write made for ``devices`` of ``program_href`` actually touches.
@@ -2966,19 +3225,6 @@ class EventProcessor:
             ):
                 return True
         return False
-
-    def _best_dderc_program_for_device(self, dev_href: str) -> DerProgramState | None:
-        """Find the highest-priority program with a DDERC that covers this device."""
-        best: DerProgramState | None = None
-        for prog_href, prog_devices in self._state.device_mapping.program_to_devices.items():
-            if dev_href not in prog_devices:
-                continue
-            derp = self._state.der_programs.get(prog_href)
-            if derp is None or derp.default_dercontrol is None:
-                continue
-            if best is None or derp.primacy < best.primacy:
-                best = derp
-        return best
 
     def _unique_devices(self, program_href: str) -> list[str]:
         """The program's devices, each once, in discovery order.

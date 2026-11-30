@@ -78,6 +78,26 @@ class TestDdercTrackerShouldApplyInitial:
         t.record_application(b"\x01" * 20, "/derp/1", self.MRID_A, primacy=0)
         assert not t.should_apply_initial(b"\x01" * 20, "/derp/2", self.MRID_B, primacy=5)
 
+    def test_cross_program_a_mode_the_higher_priority_write_lacks_is_allowed(self):
+        """IEEE 2030.5-2023 10.10.4.2.1 selects per mode: the other program still owns mode b."""
+        t = DdercTracker()
+        t.record_application(b"" * 20, "/derp/1", self.MRID_A, 0, frozenset({"a"}))
+        assert t.should_apply_initial(b"" * 20, "/derp/2", self.MRID_B, 5, frozenset({"b"}))
+
+    def test_cross_program_modes_all_applied_by_the_higher_priority_write_are_blocked(self):
+        t = DdercTracker()
+        t.record_application(b"" * 20, "/derp/1", self.MRID_A, 0, frozenset({"a", "b"}))
+        assert not t.should_apply_initial(
+            b"" * 20, "/derp/2", self.MRID_B, 5, frozenset({"a"})
+        )
+
+    def test_cross_program_unrecorded_modes_block_the_whole_default(self):
+        t = DdercTracker()
+        t.record_application(b"" * 20, "/derp/1", self.MRID_A, 0)
+        assert not t.should_apply_initial(
+            b"" * 20, "/derp/2", self.MRID_B, 5, frozenset({"b"})
+        )
+
     def test_cross_program_higher_priority_allowed(self):
         """Higher-priority program's DDERC allowed even when lower-priority already applied."""
         t = DdercTracker()
@@ -184,7 +204,70 @@ class TestInitialModes:
         t.record_application(self.LFDI, "/derp/1", b"\xbb" * 16, 5, frozenset({"a"}))
         assert t.should_apply_initial(self.LFDI, "/derp/1", b"\xbb" * 16, 5, frozenset({"b"}))
 
-    def test_without_recorded_modes_only_the_mrid_decides(self):
+    def test_without_modes_to_compare_only_the_mrid_decides(self):
+        t = DdercTracker()
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}))
+        assert not t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5)
+
+
+class TestInitialContent:
+    """A default modified in place keeps its mRID, so its content decides."""
+
+    LFDI = b"\x01" * 20
+    MRID = b"\xaa" * 16
+
+    def test_a_default_whose_content_changes_under_the_same_mrid_is_written_again(self):
+        t = DdercTracker()
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, content=b"old")
+        assert t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, content=b"new")
+
+    def test_a_default_with_unchanged_content_is_not_written_again(self):
+        t = DdercTracker()
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, content=b"same")
+        assert not t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, content=b"same")
+
+    def test_new_content_does_not_keep_the_modes_written_with_the_old_content(self):
+        t = DdercTracker()
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"old")
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"b"}), b"new")
+        assert t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"new")
+
+    def test_a_default_restored_without_a_digest_is_written_once_when_a_digest_is_given(self):
+        """A default restored from an older saved state has no digest or modes.
+
+        It is written once, then the recorded digest stops further writes.
+        """
         t = DdercTracker()
         t.record_application(self.LFDI, "/derp/1", self.MRID, 5)
-        assert not t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}))
+        assert t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, content=b"new")
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, content=b"new")
+        assert not t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, content=b"new")
+
+
+class TestRestoredModes:
+    """A default handed over keeps the modes it wrote, or records them once."""
+
+    LFDI = b"\x01" * 20
+    MRID = b"\xaa" * 16
+
+    def test_entries_report_the_modes_each_default_wrote(self):
+        t = DdercTracker()
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"c")
+        assert t.entries_for(self.LFDI) == [("/derp/1", self.MRID, 5, b"c", frozenset({"a"}))]
+
+    def test_a_default_restored_without_modes_is_written_once_to_record_them(self):
+        t = DdercTracker()
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, content=b"c")
+        assert t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"c")
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"c")
+        assert not t.should_apply_initial(
+            self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"c"
+        )
+
+    def test_a_restored_higher_priority_default_lets_a_disjoint_lower_one_through(self):
+        """The higher-priority default keeps its modes, so the cross-program check passes."""
+        t = DdercTracker()
+        t.record_application(self.LFDI, "/derp/high", self.MRID, 1, frozenset({"a"}), b"h")
+        assert t.should_apply_initial(
+            self.LFDI, "/derp/low", b"\xbb" * 16, 5, frozenset({"b"}), b"l"
+        )

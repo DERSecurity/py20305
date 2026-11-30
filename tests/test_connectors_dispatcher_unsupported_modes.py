@@ -64,6 +64,32 @@ class _Nothing(BaseConnector):
         pass
 
 
+class _DeclinesSome(BaseConnector):
+    """Implements opModFixedW and opModMaxLimW, and declines the ones in ``declines`` when called.
+
+    A connector declines a mode at run time when the device turns out not to
+    support it, as the SunSpec connector does for an absorb limit on an
+    inject-only device.
+    """
+
+    connector_name = "declines_some"
+
+    def __init__(self, *declines: str) -> None:
+        self.declines = set(declines)
+        self.applied: list[str] = []
+
+    async def _apply(self, mode: str) -> None:
+        if mode in self.declines:
+            raise ModeNotSupportedError(f"{mode} not applied: this device cannot take it")
+        self.applied.append(mode)
+
+    async def update_op_mod_fixed_w(self, params):
+        await self._apply("fixed_w")
+
+    async def update_op_mod_max_lim_w(self, params):
+        await self._apply("max_lim_w")
+
+
 def _dispatcher(connectors: dict[str, BaseConnector]) -> ConnectorDispatcher:
     registry = Mock()
 
@@ -162,6 +188,61 @@ class TestDispatcher:
             await dispatcher.apply_default_control_by_lfdi(
                 LFDI_A, _default(_base(max_lim_w=True)), []
             )
+
+
+class TestModesDeclinedWhenApplied:
+    """A mode the connector declines while applying it is skipped like an unimplemented one."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("declined", ["fixed_w", "max_lim_w"])
+    async def test_a_control_keeps_its_other_modes_when_one_is_declined(self, declined) -> None:
+        connector = _DeclinesSome(declined)
+        dispatcher = _dispatcher({LFDI_A: connector})
+
+        await dispatcher.apply_control("/edev/1", _control(_base(fixed_w=True, max_lim_w=True)), [])
+
+        assert sorted(connector.applied) == sorted({"fixed_w", "max_lim_w"} - {declined})
+
+    @pytest.mark.asyncio
+    async def test_a_control_whose_every_mode_is_declined_is_refused(self) -> None:
+        dispatcher = _dispatcher({LFDI_A: _DeclinesSome("fixed_w", "max_lim_w")})
+
+        with pytest.raises(ModeNotSupportedError, match="cannot take it"):
+            await dispatcher.apply_control(
+                "/edev/1", _control(_base(fixed_w=True, max_lim_w=True)), []
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("declined", ["fixed_w", "max_lim_w"])
+    async def test_a_default_control_keeps_its_other_modes_when_one_is_declined(
+        self, declined
+    ) -> None:
+        connector = _DeclinesSome(declined)
+        dispatcher = _dispatcher({LFDI_A: connector})
+
+        await dispatcher.apply_default_control(
+            "/edev/1", _default(_base(fixed_w=True, max_lim_w=True)), []
+        )
+
+        assert sorted(connector.applied) == sorted({"fixed_w", "max_lim_w"} - {declined})
+
+    @pytest.mark.asyncio
+    async def test_a_default_control_whose_every_mode_is_declined_is_refused(self) -> None:
+        dispatcher = _dispatcher({LFDI_A: _DeclinesSome("fixed_w", "max_lim_w")})
+
+        with pytest.raises(ModeNotSupportedError, match="cannot take it"):
+            await dispatcher.apply_default_control(
+                "/edev/1", _default(_base(fixed_w=True, max_lim_w=True)), []
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_control_with_one_declined_mode_is_reported_active(self) -> None:
+        statuses = await _activate(
+            {LFDI_A: _DeclinesSome("max_lim_w")}, _base(fixed_w=True, max_lim_w=True)
+        )
+
+        assert ResponseCode.ACTIVE.value in statuses
+        assert ResponseCode.NOT_SUPPORTED.value not in statuses
 
 
 def _state(control: Dercontrol1, default: DefaultDercontrol | None = None) -> DiscoveredState:

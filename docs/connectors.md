@@ -91,8 +91,18 @@ is not supported (IEEE 2030.5 Table 31 status 251) and no register or enable
 point is changed. That covers a model 704 setpoint the device does not
 implement, a curve whose `yRefType` has no SunSpec reference, an
 `opModFixedVar` `refType` with no SunSpec reactive-power mode, an
-`opModTargetW` on a device with no percent base, and an `opModFreqDroop`
-`pMin` on a device without the `PMin` point or a rating.
+`opModTargetW` or `opModMaxLimWInject` on a device with no percent base
+(neither `WMax` nor `WMaxRtg`), an `opModMaxLimWAbsorb` on a device with no
+charge-rate limit, and an `opModFreqDroop` `pMin` on a device without the
+`PMin` point or a rating.
+
+An `opModFixedVar` setpoint is a percent of the base its `refType` names:
+`%setMaxW` is written with model 704 `VarSetMod` `W_MAX_PCT`, `%setMaxVar` with
+`VAR_MAX_PCT`, `%statVarAvail` with `VAR_AVAIL_PCT` and `%setMaxVA` with
+`VA_MAX_PCT`. Model 704 does not say whether `W_MAX_PCT` is a percent of `WMax`
+or of `WMaxRtg`; the device decides. IEEE 2030.5-2023 makes a negative `%setMaxW`
+value a percent of `%setMaxChargeRateW`, which no `VarSetMod` expresses, so a
+negative `%setMaxW` setpoint is declined.
 
 Curves and the frequency droop are written and adopted before the function is
 enabled, so a refused write leaves the function as it was. A curve's `yRefType`
@@ -665,10 +675,12 @@ is not silently credited with accepting every command.
 
 A DERControl that names several modes is applied for the modes the connector
 implements, and the rest are skipped: IEEE 2030.5-2023 §10.10.4.2.1 lets a
-client "reject or partially act upon" a control for its capabilities. A control
-none of whose modes the connector implements applies nothing, so the client
-answers it as rejected (Table 31 status 251, or 252 for a 2018 server) and does
-not report it as started.
+client "reject or partially act upon" a control for its capabilities. An
+`update_*` method that raises `ModeNotSupportedError`, because the device turns
+out not to support that mode, is skipped the same way, and the control's other
+modes are still applied. A control none of whose modes the connector implements
+or accepts applies nothing, so the client answers it as rejected (Table 31
+status 251, or 252 for a 2018 server) and does not report it as started.
 
 ## Reacting to the schedule
 
@@ -686,7 +698,7 @@ stays the `update_*` path's job.
 | `notification_control` | a scheduled `DERControl` was added, updated, activated, superseded, cancelled or completed |
 | `notification_default_baseline` | the program's `DefaultDERControl` baseline was added or changed |
 | `notification_doe` | a Dynamic Operating Envelope (export / import / generation / load watt-limit) changed |
-| `notification_price` | the active pricing interval changed (Pricing function set) |
+| `notification_price` | the active pricing interval changed, or ended or was cancelled with no interval after it (Pricing function set) |
 
 `notification_drlc` and `notification_flow_reservation` exist for streams the
 client does not emit yet.

@@ -10,9 +10,10 @@ import pytest
 from py20305.client.discovery import (
     _discover_tariff_profile,
     _discover_tariffs_for_fsa,
+    refresh_tariffs,
 )
-from py20305.client.errors import Sep2ProtocolError
-from py20305.client.state import DiscoveredState
+from py20305.client.errors import Sep2PayloadError, Sep2ProtocolError
+from py20305.client.state import DiscoveredState, TariffProfileState, TariffRateComponentState
 from py20305.xml.serialization import from_xml
 
 
@@ -243,3 +244,171 @@ async def test_csipaus_13_intervals_are_discovered():
     intervals = state.tariff_profiles["/tp/1"].rate_components[0].time_tariff_intervals
     assert [tti.href for tti in intervals] == ["/tp/1/rc/1/tti/1"]
     assert intervals[0].rate_component_link.href == "/tp/1/rc/1"
+
+
+def _pricing_state(fsa_hrefs: list[str]) -> DiscoveredState:
+    state = DiscoveredState()
+    state.pricing_enabled = True
+    state.end_devices = {"/edev/1": NS(fsa_list=[_fsa(h, "/tp") for h in fsa_hrefs])}
+    state.tariff_profiles = {"/tp/old": NS(href="/tp/old", tp_list_href="/tp", rate_components=[])}
+    return state
+
+
+class _ObservingClient(_MockClient):
+    """Record the profiles in ``state.tariff_profiles`` at each GET."""
+
+    def __init__(self, responses: dict[str, Any], state: DiscoveredState) -> None:
+        super().__init__(responses)
+        self._state = state
+        self.seen: list[set[str]] = []
+
+    async def get_list(self, path: str, model_type: type) -> list[Any]:
+        self.seen.append(set(self._state.tariff_profiles))
+        return await super().get_list(path, model_type)
+
+
+@pytest.mark.asyncio
+async def test_refresh_tariffs_keeps_previous_profiles_until_walk_completes():
+    state = _pricing_state(["/fsa/1"])
+    tp = _tariff_profile("/tp/1", "/tp/1/rc")
+    client = _ObservingClient(
+        {
+            "/tp": NS(poll_rate=None, tariff_profile=[tp]),
+            "/tp/1/rc": NS(rate_component=[]),
+        },
+        state,
+    )
+    await refresh_tariffs(client, state)
+
+    # A reader during the walk sees the previous tree, never an empty or partial one.
+    assert client.seen == [{"/tp/old"}, {"/tp/old"}]
+    assert set(state.tariff_profiles) == {"/tp/1"}
+
+
+@pytest.mark.asyncio
+async def test_refresh_tariffs_that_fails_keeps_previous_profiles():
+    state = _pricing_state(["/fsa/1"])
+    client = _MockClient({"/tp": Sep2ProtocolError("server error", status_code=500)})
+    with pytest.raises(Sep2ProtocolError):
+        await refresh_tariffs(client, state)
+    assert set(state.tariff_profiles) == {"/tp/old"}
+
+
+def _state_with_live_schedule() -> DiscoveredState:
+    """Return pricing state whose last read listed /tp/1 > /tp/1/rc/1 > one interval."""
+    state = _pricing_state(["/fsa/1"])
+    rc_state = TariffRateComponentState(
+        rate_component=_rate_component("/tp/1/rc/1", "/tp/1/rc/1/tti"),
+        href="/tp/1/rc/1",
+        time_tariff_intervals=[_tti("/tp/1/rc/1/tti/1")],
+        tti_list_href="/tp/1/rc/1/tti",
+    )
+    state.tariff_profiles = {
+        "/tp/1": TariffProfileState(
+            profile=_tariff_profile("/tp/1", "/tp/1/rc"),
+            href="/tp/1",
+            primacy=1,
+            rate_components=[rc_state],
+            discovered_from_fsa_href="/fsa/1",
+            tp_list_href="/tp",
+        )
+    }
+    return state
+
+
+def _intervals(state: DiscoveredState) -> list[str]:
+    return [
+        tti.href
+        for tp_state in state.tariff_profiles.values()
+        for rc_state in tp_state.rate_components
+        for tti in rc_state.time_tariff_intervals
+    ]
+
+
+@pytest.mark.asyncio
+async def test_refresh_tariffs_keeps_schedule_when_interval_list_read_fails():
+    state = _state_with_live_schedule()
+    client = _MockClient(
+        {
+            "/tp": NS(poll_rate=None, tariff_profile=[_tariff_profile("/tp/1", "/tp/1/rc")]),
+            "/tp/1/rc": NS(rate_component=[_rate_component("/tp/1/rc/1", "/tp/1/rc/1/tti")]),
+            "/tp/1/rc/1/tti": Sep2ProtocolError("server error", status_code=503),
+        }
+    )
+    await refresh_tariffs(client, state)
+    assert _intervals(state) == ["/tp/1/rc/1/tti/1"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_tariffs_keeps_rate_components_when_their_list_read_fails():
+    state = _state_with_live_schedule()
+    client = _MockClient(
+        {
+            "/tp": NS(poll_rate=None, tariff_profile=[_tariff_profile("/tp/1", "/tp/1/rc")]),
+            "/tp/1/rc": Sep2ProtocolError("server error", status_code=503),
+        }
+    )
+    await refresh_tariffs(client, state)
+    assert _intervals(state) == ["/tp/1/rc/1/tti/1"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_tariffs_keeps_profiles_when_profile_list_read_fails():
+    state = _state_with_live_schedule()
+    client = _MockClient({"/tp": Sep2PayloadError("bad body", path="/tp", body_length=0)})
+    await refresh_tariffs(client, state)
+    assert _intervals(state) == ["/tp/1/rc/1/tti/1"]
+
+
+class _FailSecondReadClient(_MockClient):
+    """Fail every read of ``path`` after the first."""
+
+    def __init__(self, responses: dict[str, Any], path: str) -> None:
+        super().__init__(responses)
+        self._path = path
+        self.reads = 0
+
+    async def get_list(self, path: str, model_type: type) -> list[Any]:
+        if path.split("?")[0] == self._path:
+            self.reads += 1
+            if self.reads > 1:
+                raise Sep2PayloadError("bad body", path=path, body_length=0)
+        return await super().get_list(path, model_type)
+
+
+@pytest.mark.asyncio
+async def test_failed_second_read_of_shared_list_keeps_confirmed_removal():
+    # Two FSAs link the same TariffProfileList. The first read shows /tp/1 was
+    # removed; a failed second read must not bring it back.
+    state = _state_with_live_schedule()
+    state.end_devices = {"/edev/1": NS(fsa_list=[_fsa("/fsa/1", "/tp"), _fsa("/fsa/2", "/tp")])}
+    client = _FailSecondReadClient({"/tp": NS(poll_rate=None, tariff_profile=[])}, "/tp")
+
+    await refresh_tariffs(client, state)
+
+    assert state.tariff_profiles == {}
+
+
+@pytest.mark.asyncio
+async def test_failed_list_read_keeps_only_profiles_from_that_list():
+    state = _state_with_live_schedule()
+    removed = state.tariff_profiles["/tp/1"]
+    kept = TariffProfileState(
+        profile=_tariff_profile("/tpb/1", "/tpb/1/rc"),
+        href="/tpb/1",
+        primacy=1,
+        discovered_from_fsa_href="/fsa/2",
+        tp_list_href="/tpb",
+    )
+    state.tariff_profiles = {"/tp/1": removed, "/tpb/1": kept}
+    state.end_devices = {"/edev/1": NS(fsa_list=[_fsa("/fsa/1", "/tp"), _fsa("/fsa/2", "/tpb")])}
+    client = _MockClient(
+        {
+            "/tp": NS(poll_rate=None, tariff_profile=[]),
+            "/tpb": Sep2PayloadError("bad body", path="/tpb", body_length=0),
+        }
+    )
+
+    await refresh_tariffs(client, state)
+
+    assert state.tariff_profiles == {"/tpb/1": kept}

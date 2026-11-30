@@ -43,6 +43,9 @@ _SUBSCRIPTION_LOST_STATUSES: frozenset[int] = frozenset({401, 404})
 # A.2.7.2) and is handled the same way so such a server still renews.
 _PUT_RENEWAL_FALLBACK_STATUSES: frozenset[int] = frozenset({404, 405})
 
+# Longest wait between checks of the renewal loop.
+_RENEWAL_CHECK_SECONDS = 3600
+
 RenewalMethod = Literal["post", "put"]
 
 _DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
@@ -226,6 +229,8 @@ class SubscriptionManager:
             store = MemorySubscriptionStore()
         self._store: SubscriptionStore = store
         self._notifications: deque[StoredNotification] = deque(maxlen=max_notifications)
+        # time.monotonic() of the last processed notification per resource. The
+        # monotonic clock keeps a wall-clock step from stretching the window.
         self._dedup_cache: dict[str, float] = {}
         # Resources the server has cancelled (status=1) -- auto-subscribe skips
         # these so we honour the cancellation (poll-only) instead of immediately
@@ -1225,20 +1230,26 @@ class SubscriptionManager:
     ) -> None:
         """Run subscription renewal loop until shutdown is signaled.
 
-        Renews subscriptions that are older than ``interval_seconds``
-        (default 24h). IEEE 2030.5 server-side subscriptions expire after 36h.
+        Renews each subscription ``interval_seconds`` (default 24h) after it
+        was created or last renewed. IEEE 2030.5 server-side subscriptions
+        expire after 36h. The loop checks every ``interval_seconds / 24``, one
+        hour at the default interval, and renews the subscriptions that are
+        due. A subscription created or adopted at any time, also by another
+        manager sharing the store, is therefore renewed at most one check late.
+        The check interval also spaces out retries of a failed renewal
+        (IEEE 2030.5-2023 8.9.3.4 a: renewals no more often than every hour).
         Returns at once in a manager that does not maintain the set.
         """
         if not self.maintains_set:
             return
+        check_every = min(_RENEWAL_CHECK_SECONDS, interval_seconds / 24)
         while not shutdown.is_set():
             try:
-                await asyncio.wait_for(shutdown.wait(), timeout=interval_seconds)
+                await asyncio.wait_for(shutdown.wait(), timeout=check_every)
                 break  # shutdown signaled
             except TimeoutError:
-                pass  # interval elapsed, time to renew
+                pass  # time to check
 
-            # Renew stale subscriptions
             now = time.time()
             for uri in [s.subscription_uri for s in self._store.values()]:
                 state = self._store.get(uri)
@@ -1274,19 +1285,41 @@ class SubscriptionManager:
         return state.resource_type if state is not None else None
 
     # ------------------------------------------------------------------
-    # WP4e: Duplicate notification deduplication
+    # Duplicate notification suppression
     # ------------------------------------------------------------------
 
     _DEDUP_WINDOW: float = 5.0
 
     def is_duplicate_notification(self, resource_href: str) -> bool:
-        """Check if a notification for this resource is a duplicate (within 5s window)."""
-        now = time.time()
+        """Return True if a notification for this resource was processed in the last 5 s.
+
+        Otherwise record this notification as processed and return False. A
+        suppressed notification may report a newer change than the one processed:
+        call :meth:`followup_delay` to schedule the re-poll that picks it up.
+        """
+        now = time.monotonic()
         last = self._dedup_cache.get(resource_href)
         if last is not None and now - last < self._DEDUP_WINDOW:
             return True
         self._dedup_cache[resource_href] = now
         return False
+
+    def followup_delay(self, resource_href: str) -> float | None:
+        """Return the seconds until a suppressed notification's follow-up re-poll is due.
+
+        The follow-up is due when the dedup window of ``resource_href`` ends.
+        Return None when the resource has no dedup entry.
+
+        An entry written by :meth:`record_notification_ancestry` gets a
+        follow-up too. The targeted fetch behind it read the DERControlList,
+        not the DERProgram, and the server may have changed the program or its
+        default in the same burst. No resource version is available to prove
+        the change was already read.
+        """
+        last = self._dedup_cache.get(resource_href)
+        if last is None:
+            return None
+        return max(0.0, last + self._DEDUP_WINDOW - time.monotonic())
 
     def forget_notification(self, resource_href: str) -> None:
         """Forget that a notification for ``resource_href`` was seen.
@@ -1302,7 +1335,9 @@ class SubscriptionManager:
         When a targeted fetch for /edev/1/derp/3/derc succeeds, record ancestor
         paths up to and including /derp (/edev/1/derp/3, /edev/1/derp) so that
         the server's same-batch DERProgram and DERProgramList notifications
-        are suppressed within the dedup window.
+        are not re-polled at once. Each one suppressed schedules a single
+        follow-up re-poll when the window ends (see :meth:`followup_delay`), so
+        a change to the program in the same burst is still read.
 
         Walk stops at /derp. FSAList (/edev/.../fsa, /edev/.../fsa/N) and
         EndDeviceList (/edev, /edev/N) ancestors represent independent structural
@@ -1310,7 +1345,7 @@ class SubscriptionManager:
         (e.g. conformance test BASIC-003 remove_derp + add_fsa). Suppressing them would
         swallow legitimate full-rediscovery triggers.
         """
-        now = time.time()
+        now = time.monotonic()
         path = resource_href.rstrip("/")
         parts = path.strip("/").split("/")
         for i in range(len(parts) - 1, 0, -1):

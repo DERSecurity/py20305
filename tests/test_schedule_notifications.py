@@ -8,6 +8,7 @@ test_events_processor.py.
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -170,3 +171,150 @@ class TestRelayScheduleNotification:
         assert len(good.received) == 1
         warnings = store.snapshot()["warnings"]
         assert any("on_schedule_notification" in w["message"] for w in warnings)
+
+
+class _GatedConnector(BaseConnector):
+    """Hold the first notification until ``release`` is set; record finish order."""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+        self.finished: list[str] = []
+
+    async def on_schedule_notification(self, notification: ScheduleNotification) -> None:
+        if not self.finished and notification.transition == "active":
+            await self.release.wait()
+        self.finished.append(notification.transition)
+
+
+class TestRelayOrdering:
+    @pytest.mark.asyncio
+    async def test_connector_receives_stream_in_relay_order_while_others_continue(self):
+        """A slow delivery delays only its own connector's later notifications.
+
+        The older "active" notification is still in delivery when the newer
+        "completed" one is relayed. The slow connector must finish them in relay
+        order; the other connector receives both without waiting for it.
+        """
+        slow, fast = _GatedConnector(), _RecordingConnector()
+        lfdis = ["a" * 40, "b" * 40]
+        dispatcher = ConnectorDispatcher(
+            _registry_for({lfdis[0]: slow, lfdis[1]: fast}), lambda h: None
+        )
+        older = asyncio.create_task(
+            dispatcher.relay_schedule_notification(lfdis, _notif("price", "active"))
+        )
+        newer = asyncio.create_task(
+            dispatcher.relay_schedule_notification(lfdis, _notif("price", "completed"))
+        )
+        await asyncio.sleep(0.05)
+        assert [n.transition for n in fast.received] == ["active", "completed"]
+        assert slow.finished == []
+
+        slow.release.set()
+        await asyncio.gather(older, newer)
+        assert slow.finished == ["active", "completed"]
+
+    @pytest.mark.asyncio
+    async def test_newer_relay_waits_for_an_older_relay_resolving_a_shared_device(self):
+        """A connector gets a stream in relay order even when resolution is slow.
+
+        The older relay targets A and B and is still resolving B when a newer
+        relay for A alone arrives. A must still receive "active" before
+        "completed".
+        """
+        a, b = "a" * 40, "b" * 40
+        conn_a, conn_b = _RecordingConnector(), _RecordingConnector()
+        gate = asyncio.Event()
+        registry = Mock()
+
+        def get_connector(lfdi: str):
+            proxy = Mock()
+            if lfdi == b:
+
+                async def slow_resolve():
+                    await gate.wait()
+                    return conn_b
+
+                proxy.aresolve = slow_resolve
+            else:
+                proxy.aresolve = AsyncMock(return_value=conn_a)
+            return proxy
+
+        registry.get_connector.side_effect = get_connector
+        dispatcher = ConnectorDispatcher(registry, lambda h: None)
+
+        older = asyncio.create_task(
+            dispatcher.relay_schedule_notification([a, b], _notif("price", "active"))
+        )
+        await asyncio.sleep(0)
+        newer = asyncio.create_task(
+            dispatcher.relay_schedule_notification([a], _notif("price", "completed"))
+        )
+        await asyncio.sleep(0.05)
+        gate.set()
+        await asyncio.gather(older, newer)
+
+        assert [n.transition for n in conn_a.received] == ["active", "completed"]
+        assert [n.transition for n in conn_b.received] == ["active"]
+
+    @pytest.mark.asyncio
+    async def test_a_shared_connector_gets_relays_for_different_devices_in_order(self):
+        """Two devices behind one connector: the older relay is delivered first.
+
+        The relays name different devices, so only the connector they resolve
+        to links them. The older relay is still resolving A when the newer one
+        for B is relayed.
+        """
+        a, b = "a" * 40, "b" * 40
+        shared = _RecordingConnector()
+        gate = asyncio.Event()
+        registry = Mock()
+
+        def get_connector(lfdi: str):
+            proxy = Mock()
+            if lfdi == a:
+
+                async def slow_resolve():
+                    await gate.wait()
+                    return shared
+
+                proxy.aresolve = slow_resolve
+            else:
+                proxy.aresolve = AsyncMock(return_value=shared)
+            return proxy
+
+        registry.get_connector.side_effect = get_connector
+        dispatcher = ConnectorDispatcher(registry, lambda h: None)
+
+        older = asyncio.create_task(
+            dispatcher.relay_schedule_notification([a], _notif("price", "active"))
+        )
+        await asyncio.sleep(0)
+        newer = asyncio.create_task(
+            dispatcher.relay_schedule_notification([b], _notif("price", "completed"))
+        )
+        await asyncio.sleep(0.05)
+        gate.set()
+        await asyncio.gather(older, newer)
+
+        assert [n.transition for n in shared.received] == ["active", "completed"]
+
+    @pytest.mark.asyncio
+    async def test_a_relay_does_not_wait_for_an_older_delivery_to_another_connector(self):
+        """Once the older relay has resolved, only a shared connector holds a newer one up."""
+        a, b = "a" * 40, "b" * 40
+        slow, fast = _GatedConnector(), _RecordingConnector()
+        dispatcher = ConnectorDispatcher(_registry_for({a: slow, b: fast}), lambda h: None)
+
+        older = asyncio.create_task(
+            dispatcher.relay_schedule_notification([a], _notif("price", "active"))
+        )
+        await asyncio.sleep(0)
+        await asyncio.wait_for(
+            dispatcher.relay_schedule_notification([b], _notif("price", "completed")), 1
+        )
+        assert [n.transition for n in fast.received] == ["completed"]
+        assert slow.finished == []
+        slow.release.set()
+        await older
+        assert slow.finished == ["active"]

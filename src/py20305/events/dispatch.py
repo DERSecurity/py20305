@@ -134,7 +134,9 @@ class ControlDispatcher(Protocol):
         Informational push (see ScheduleNotification). Resolves connectors,
         de-duplicates connector instances (one connector may own several LFDIs),
         and isolates per-connector errors so a throwing connector can't affect
-        event processing or the others.
+        event processing or the others. Callers start one relay per
+        notification without waiting for earlier ones, so an implementation
+        should deliver a stream's notifications to each connector in call order.
         """
         ...
 
