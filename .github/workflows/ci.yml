@@ -66,7 +66,7 @@ jobs:
           --junitxml=junit.xml
       - name: Upload reports
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: reports
           path: |
@@ -94,7 +94,7 @@ jobs:
           python -m zipfile -l dist/*.whl | grep -c 'schemas/.*\.xsd' | \
             xargs -I{} sh -c 'test {} -eq 8 || { echo "expected 8 XSDs in the wheel, found {}"; exit 1; }'
           echo "8 XSDs present in the wheel"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
