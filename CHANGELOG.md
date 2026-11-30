@@ -9,7 +9,7 @@ below says so explicitly.
 
 Nothing yet.
 
-## [1.1.0] - 2026-11-28
+## [1.1.0] - 2026-11-30
 
 ### Added
 
@@ -36,6 +36,8 @@ Nothing yet.
 
 - **The client reads the aggregation an EndDevice represents (#116).** IEEE 2030.5-2023 §8.7 lets an EndDevice represent several devices, with a `distribution` (AggregationDistributionType: Uniform, Prorate or Priority) that says how its controls are shared among the members. Discovery now reads, for each EndDevice that carries a non-zero `distribution` or an aggregation link, its AggregatedDeviceList and, for a Priority distribution, its AggregationPriority, as Annex C.3 describes, and reads them again on each EndDeviceList refresh and on a poll of their own at the list's `pollRate`, which a subscription never suppresses. The result is an `AggregationInfo` on the EndDevice's state, also returned by `CsipClient.aggregation(lfdi)`: the distribution, the members (with the ones the server marked disabled before removal, §8.7.3.1) and the priority order. A list or a priority that cannot be read, including on a timeout, is logged; the previous read's members and priority are kept. `CsipClient.register_aggregated_device` POSTs a member to an AggregatedDeviceList, after an `sFDI` query (§8.7.3.2) so a member the list already holds is never posted again. Sharing a control across the members stays with the application; see the guide "Aggregations".
 
+- **`Sep2Client.seconds_since_contact()` and `get_list(..., absent_as_empty=False)` (#127).** `seconds_since_contact()` returns the seconds since the last reachable round-trip on the monotonic clock, or `None` before the first. `get_list` with `absent_as_empty=False` raises the new `Sep2ListNotFoundError` (a `Sep2ProtocolError` with status 404) for a first-page 404 instead of returning an empty list, for a caller that must tell a list the server does not serve from an empty one.
+
 ### Changed
 
 - **CI tests a locked set of dependencies, and the release SBOM says so (#98).** `uv.lock` pins the versions CI installs, so a new upstream release cannot change what CI tests until a Dependabot pull request updates the lock. The lock does not ship: `pip install py20305` still resolves the ranges in `pyproject.toml`, and a weekly `Latest dependencies` workflow tests the newest versions those ranges allow. Set up a development environment with `uv sync --extra dev`. The release SBOM now records its dependency resolution as `tested-lock`: the versions the lock pins and the test suite runs against, which a consumer resolving the ranges may not get.
@@ -59,6 +61,8 @@ Nothing yet.
   wheel installed inside the image is the same one PyPI serves. The pinned
   development and documentation dependencies and the workflow actions move to
   their current releases in the same change.
+
+- **The price stream relays an interval that ends with no interval after it (#127).** When the active TimeTariffInterval ends, is cancelled or is removed with its RateComponent or TariffProfile, and none follows, connectors' `notification_price` now receives it with transition `completed` (its effective end has passed) or `cancelled`, as the control stream does. Before, nothing was relayed and a connector kept the expired price through the gap. A connector that ignores `transition` re-applies the ended price, so it behaves as before.
 
 ### Fixed
 
@@ -122,6 +126,24 @@ Nothing yet.
   **A negative `opModFixedVar` `%setMaxW` setpoint is declined, and a missing `refType` is no longer read as `%setMaxW` (#107).** IEEE 2030.5-2023 makes a negative `%setMaxW` value a percent of `%setMaxChargeRateW`, which no model 704 `VarSetMod` expresses. Closes #106.
 
 - **A cancelled event's delayed fallback to the DefaultDERControl now runs (#115).** When a running event is cancelled, IEEE 2030.5 §10.2.3.3 has the client wait out the greater of the absolute randomizeStart and randomizeDuration before falling back. The timer that waits it out skipped its callback because the event was already cancelled, so the fallback never ran and the device stayed on the cancelled control until the event left the store. Finished timers were also never forgotten, so a pending-timer check stayed true for the life of the event and held back the default for the whole program. Both are fixed, and the fallback now counts as event work, so a process handing its devices over waits for its writes before saving their state.
+
+- **A change notified within 5 s of the previous change to the same resource is no longer lost (#127).** The client skips a data-change notification for a resource it processed in the last 5 s, so a burst of notifications costs one re-poll. A later notification in that window could report a newer change, and skipping it left the client on the old state until the next scheduled poll, which for tariffs is hourly. A skipped notification now schedules one follow-up re-poll for when the window ends, and further notifications in the window join it. A parent DERProgram notification that a targeted DERControlList fetch has already covered still causes no extra re-poll. A notification the list/non-list filter rejects no longer starts the window. TariffProfileList and TimeTariffIntervalList notifications skip the 5 s check, as DERControlList notifications do. Pending follow-ups are cancelled at shutdown.
+
+  **A control or price notification that arrives during a rediscovery is re-polled after it (#127).** The re-poll was dropped on the assumption that the rediscovery would read the change, but the rediscovery may already have read that list. While subscriptions suppress polling, the change then waited for the heartbeat poll.
+
+  **A price interval that starts or ends between tariff polls is relayed at that moment (#127).** The tariff processor ran only on the tariff poll, so a new interval's price reached connectors up to one pollRate late, often an hour. A timer now runs the processor at the next interval boundary on the server timebase. A failed ConsumptionTariffInterval fetch is retried after 5 s, doubling to 60 s, instead of at the next poll. A failed read of a TariffProfileList, RateComponentList or TimeTariffIntervalList, during a poll or a rediscovery, keeps the schedule already held instead of installing an empty one; only a successful read removes a price. Each TariffProfileList is read once per refresh, so a failed read through one FSA cannot undo a removal a successful read through another confirmed.
+
+  **Tariff re-polls run one at a time, and a refresh no longer exposes a partial tariff tree (#127).** Re-polls from the schedule, from notifications and from the boundary timer could interleave, so an older read could be relayed after a newer one. `refresh_tariffs` now builds the tree separately and assigns it when the walk completes; a failed walk keeps the previous tree.
+
+  **A DefaultDERControl modified in place is written to the device again (#127).** A modified default keeps its mRID, and the client compared only the mRID, primacy and modes, so the device kept the old settings until an event on the program ended. The client now compares a digest of the default's settings; a new version with the same settings causes no write.
+
+  **A DER control missed by a paged or out-of-date read is no longer cancelled (#127).** A server that adds or removes a control between two page reads shifts the later pages, and the read misses a control the server still serves. Cancellation is final, so a control missing from a list read in more than one page is now cancelled only if an immediate second read also misses it. A 404 for a DERControlList no longer counts as an empty list, so a server restart cannot cancel every event of a program; a 204 or an empty list still does. A notification's strict refresh raises that 404 instead of reporting the notification handled. Before each cancellation the client checks the program's current list again, so a control a newer read restored is kept. A DERControlList, DefaultDERControl or DERCurveList read that finishes after a read that started later is discarded instead of replacing the newer result.
+
+  **Subscriptions are renewed one interval after they were created or renewed (#127).** The renewal loop woke once per interval and skipped a subscription younger than the interval, so a subscription created or adopted after the loop started waited almost two intervals, past the 36 h after which a server may drop it. The loop now checks every 1/24 of the interval, once an hour at the default 24 h interval, and renews each subscription that is due, so a renewal is at most one check late.
+
+  **Elapsed-time checks use the monotonic clock (#127).** A wall-clock step (an NTP correction, or an operator setting the clock) could start comms-loss handling with no real silence, hide a real one, skip the connection heartbeat probe, stretch the notification dedup window, or move the cancellation wind-down to fallback controls. These now measure elapsed time on the monotonic clock. `seconds_since_last_contact` in the status API does too.
+
+  **A connector receives each schedule notification stream in the order it was relayed (#127).** `ConnectorDispatcher` delivered every relay as an independent task, so a slow delivery of an older price, control or DOE notification could finish after a newer one and leave the connector on the old value. Deliveries to one connector on one stream now run one after another in relay order; other connectors and streams are not held up, and event processing never waits for delivery.
 
 ### Security
 
