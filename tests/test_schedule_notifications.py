@@ -258,10 +258,15 @@ class TestRelayOrdering:
         assert [n.transition for n in conn_b.received] == ["active"]
 
     @pytest.mark.asyncio
-    async def test_relay_for_other_devices_does_not_wait_for_a_slow_resolution(self):
-        """A slow resolution delays only relays that share one of its devices."""
+    async def test_a_shared_connector_gets_relays_for_different_devices_in_order(self):
+        """Two devices behind one connector: the older relay is delivered first.
+
+        The relays name different devices, so only the connector they resolve
+        to links them. The older relay is still resolving A when the newer one
+        for B is relayed.
+        """
         a, b = "a" * 40, "b" * 40
-        conn_a, conn_b = _RecordingConnector(), _RecordingConnector()
+        shared = _RecordingConnector()
         gate = asyncio.Event()
         registry = Mock()
 
@@ -271,11 +276,11 @@ class TestRelayOrdering:
 
                 async def slow_resolve():
                     await gate.wait()
-                    return conn_a
+                    return shared
 
                 proxy.aresolve = slow_resolve
             else:
-                proxy.aresolve = AsyncMock(return_value=conn_b)
+                proxy.aresolve = AsyncMock(return_value=shared)
             return proxy
 
         registry.get_connector.side_effect = get_connector
@@ -285,10 +290,31 @@ class TestRelayOrdering:
             dispatcher.relay_schedule_notification([a], _notif("price", "active"))
         )
         await asyncio.sleep(0)
+        newer = asyncio.create_task(
+            dispatcher.relay_schedule_notification([b], _notif("price", "completed"))
+        )
+        await asyncio.sleep(0.05)
+        gate.set()
+        await asyncio.gather(older, newer)
+
+        assert [n.transition for n in shared.received] == ["active", "completed"]
+
+    @pytest.mark.asyncio
+    async def test_a_relay_does_not_wait_for_an_older_delivery_to_another_connector(self):
+        """Once the older relay has resolved, only a shared connector holds a newer one up."""
+        a, b = "a" * 40, "b" * 40
+        slow, fast = _GatedConnector(), _RecordingConnector()
+        dispatcher = ConnectorDispatcher(_registry_for({a: slow, b: fast}), lambda h: None)
+
+        older = asyncio.create_task(
+            dispatcher.relay_schedule_notification([a], _notif("price", "active"))
+        )
+        await asyncio.sleep(0)
         await asyncio.wait_for(
             dispatcher.relay_schedule_notification([b], _notif("price", "completed")), 1
         )
-        assert [n.transition for n in conn_b.received] == ["completed"]
-        gate.set()
+        assert [n.transition for n in fast.received] == ["completed"]
+        assert slow.finished == []
+        slow.release.set()
         await older
-        assert [n.transition for n in conn_a.received] == ["active"]
+        assert slow.finished == ["active"]

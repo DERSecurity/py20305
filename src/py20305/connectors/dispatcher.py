@@ -12,6 +12,7 @@ import copy
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from py20305.commands import (
@@ -102,6 +103,18 @@ def unused_update_methods(connector_class: type) -> list[str]:
     )
 
 
+
+@dataclass(eq=False)
+class _PendingRelay:
+    """A schedule relay that has not queued its deliveries yet."""
+
+    #: Set once the relay's connectors are resolved.
+    resolved: asyncio.Future[None]
+    #: Set once the relay has queued its deliveries, or failed.
+    queued: asyncio.Future[None]
+    #: The relay groups the relay delivers to, known once ``resolved`` is set.
+    groups: set[object] = field(default_factory=set)
+
 class ConnectorDispatcher:
     """Implements ControlDispatcher protocol using the connector system.
 
@@ -157,9 +170,9 @@ class ConnectorDispatcher:
         #: delivery. Each delivery waits for the one before it, so a connector
         #: receives a stream's notifications in the order they were relayed.
         self._relay_tails: dict[tuple[object, str], asyncio.Task[None]] = {}
-        # The latest relay of each (lfdi, stream) still resolving its connectors.
-        # A newer relay naming that device queues its deliveries only after it.
-        self._relay_resolving: dict[tuple[str, str], asyncio.Future[None]] = {}
+        #: Relays of each stream that have not queued their deliveries yet, oldest
+        #: first. A newer relay queues after each one that shares a relay group.
+        self._relays_in_flight: dict[str, list[_PendingRelay]] = {}
 
     @property
     def telemetry(self) -> DeviceTelemetryEmitter | None:
@@ -944,31 +957,41 @@ class ConnectorDispatcher:
         Without this, an older notification still in delivery could finish
         after a newer one and leave the connector on stale schedule data.
 
-        The order is reserved before connectors are resolved. A relay waits to
-        queue its deliveries until every older relay of the stream that names
-        one of the same devices has queued its own, so a slow resolution of an
-        older relay cannot let a newer one reach a shared device first. Relays
-        for other devices do not wait.
+        The order is taken when the relay starts, before its connectors are
+        resolved. Before a relay queues its deliveries, it waits for every older
+        relay of the stream to resolve its connectors, which is immediate once a
+        connector is resolved, and then for each older relay that shares one of
+        its relay groups to queue its own. A slow resolution of an older relay
+        therefore cannot let a newer one reach a shared connector first, even
+        for a different device. Delivery to other relay groups never waits.
         """
-        keys = [(lfdi, notification.stream) for lfdi in dict.fromkeys(lfdis)]
-        earlier = {self._relay_resolving[key] for key in keys if key in self._relay_resolving}
-        queued: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        for key in keys:
-            self._relay_resolving[key] = queued
+        loop = asyncio.get_running_loop()
+        relay = _PendingRelay(resolved=loop.create_future(), queued=loop.create_future())
+        in_flight = self._relays_in_flight.setdefault(notification.stream, [])
+        earlier = list(in_flight)
+        in_flight.append(relay)
+        tasks: list[asyncio.Task[None]] = []
         try:
-            targets = await self._resolve_relay_targets(lfdis, notification)
-            if earlier:
-                # asyncio.wait does not raise when an earlier relay failed.
-                await asyncio.wait(earlier)
+            targets: list[tuple[object, str, BaseConnector]] = []
+            try:
+                targets = await self._resolve_relay_targets(lfdis, notification)
+            finally:
+                relay.groups = {group for group, _, _ in targets}
+                relay.resolved.set_result(None)
+            for other in earlier:
+                # asyncio.wait does not raise when the other relay failed.
+                await asyncio.wait({other.resolved})
+                if other.groups & relay.groups:
+                    await asyncio.wait({other.queued})
             tasks = [
                 self._queue_notification(group, lfdi, connector, notification)
                 for group, lfdi, connector in targets
             ]
         finally:
-            queued.set_result(None)
-            for key in keys:
-                if self._relay_resolving.get(key) is queued:
-                    del self._relay_resolving[key]
+            relay.queued.set_result(None)
+            in_flight.remove(relay)
+            if not in_flight:
+                del self._relays_in_flight[notification.stream]
         if tasks:
             await asyncio.gather(*tasks)
 
