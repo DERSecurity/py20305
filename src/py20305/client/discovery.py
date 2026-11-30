@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
@@ -12,7 +13,7 @@ from typing import Any
 from lxml import etree
 
 from py20305.client.aggregation import aggregation_poll_rate, read_aggregation
-from py20305.client.errors import Sep2PayloadError, Sep2ProtocolError
+from py20305.client.errors import Sep2ListNotFoundError, Sep2PayloadError, Sep2ProtocolError
 from py20305.client.http import Sep2Client
 from py20305.client.poll_rate import DEFAULT_POLL_RATE, normalize_poll_rate
 from py20305.client.scope import DeviceFilter
@@ -81,6 +82,68 @@ def _declared_csipaus_namespace(raw_dcap: bytes) -> str:
     if "csipaus" in prefixed:
         return prefixed["csipaus"]
     return next(iter(prefixed.values()), default or NS_CSIPAUS)
+
+
+#: Source of read tickets, numbered in the order reads start.
+_read_tickets = itertools.count(1)
+
+
+def _start_read() -> int:
+    """Return a ticket for a read that is about to start."""
+    return next(_read_tickets)
+
+
+def _read_lands(derp_state: DerProgramState, resource: str, ticket: int) -> bool:
+    """Return True when the read with ``ticket`` may set ``resource`` on the program.
+
+    A scheduled poll and a notification's targeted fetch can read the same
+    resource at once, and the older read can finish last. It is dropped when a
+    read that started later has already set the resource, so stale data cannot
+    replace newer data. A DERControl list put back to an older version would
+    have IEEE 2030.5-2023 §10.2.2.3 rule p) cancel the newer controls for good.
+    """
+    if derp_state.read_tickets.get(resource, 0) > ticket:
+        logger.debug(
+            "Dropping a %s read for program %s: a newer read finished first",
+            resource,
+            derp_state.href,
+        )
+        return False
+    derp_state.read_tickets[resource] = ticket
+    return True
+
+
+def _store_der_controls(derp_state: DerProgramState, derc_pages: list[Any], ticket: int) -> None:
+    """Replace the program's DERControls with a complete list read.
+
+    Skipped when a newer read of the list has already set it.
+    """
+    if not _read_lands(derp_state, "der_controls", ticket):
+        return
+    # Assigned as a new list, not cleared and refilled, so a pass that is
+    # iterating over the previous list is not disturbed.
+    derp_state.der_controls = [derc for page in derc_pages for derc in page.dercontrol]
+    derp_state.der_controls_complete = True
+    derp_state.der_controls_pages = len(derc_pages)
+
+
+async def read_der_control_mrids(
+    client: Sep2Client, derp_state: DerProgramState
+) -> set[bytes] | None:
+    """Read the program's DERControl list again and return the mRIDs it serves.
+
+    Returns None when the list cannot be read completely. Does not change the
+    program state.
+    """
+    derc_list_href = _extract_href(derp_state.program.dercontrol_list_link)
+    if not derc_list_href:
+        return None
+    try:
+        derc_pages = await client.get_list(derc_list_href, DercontrolList, absent_as_empty=False)
+    except Exception as exc:
+        logger.warning("Could not read the DERControl list at %s again: %s", derc_list_href, exc)
+        return None
+    return {derc.m_rid.value for page in derc_pages for derc in page.dercontrol}
 
 
 def _paging_fault(exc: Sep2ProtocolError) -> bool:
@@ -309,12 +372,18 @@ async def _discover_program(client: Sep2Client, derp: Any, derp_href: str) -> De
     derc_list_href = _extract_href(derp.dercontrol_list_link)
     if derc_list_href:
         try:
-            derc_pages = await client.get_list(derc_list_href, DercontrolList)
+            ticket = _start_read()
+            derc_pages = await client.get_list(
+                derc_list_href, DercontrolList, absent_as_empty=False
+            )
             for derc_page in derc_pages:
-                derp_state.der_controls.extend(derc_page.dercontrol)
                 if hasattr(derc_page, "subscribable") and derc_page.subscribable:
                     derp_state.derc_list_subscribable = True
-            derp_state.der_controls_complete = True
+            _store_der_controls(derp_state, derc_pages, ticket)
+        except Sep2ListNotFoundError:
+            # Not served is not the same as served empty: the list stays
+            # incomplete, so no event is cancelled for being absent from it.
+            logger.debug("DERControl list at %s not found (HTTP 404)", derc_list_href)
         except Sep2PayloadError as exc:
             logger.warning("Skipping DERControl list for program %s: %s", derp_href, exc)
         except Exception:
@@ -345,10 +414,14 @@ async def _discover_program(client: Sep2Client, derp: Any, derp_href: str) -> De
     return derp_state
 
 
-async def _discover_rate_component(client: Sep2Client, rc: Any) -> TariffRateComponentState:
+async def _discover_rate_component(
+    client: Sep2Client, rc: Any, previous: TariffRateComponentState | None = None
+) -> TariffRateComponentState:
     """Discover a RateComponent's TimeTariffInterval schedule.
 
-    The caller guarantees ``rc.href`` is set.
+    The caller guarantees ``rc.href`` is set. When the interval list read
+    fails, the schedule from *previous* (the last read of this RateComponent)
+    is kept: a failed read does not show that the intervals were removed.
     """
     rc_state = TariffRateComponentState(rate_component=rc, href=rc.href)
     tti_list_href = _extract_href(rc.time_tariff_interval_list_link)
@@ -362,52 +435,93 @@ async def _discover_rate_component(client: Sep2Client, rc: Any) -> TariffRateCom
                     rc_state.tti_list_subscribable = True
         except Sep2PayloadError as exc:
             logger.warning("Skipping TimeTariffInterval list at %s: %s", tti_list_href, exc)
+            _keep_previous_schedule(rc_state, previous)
         except Exception:
             logger.warning(
                 "Failed to parse TimeTariffInterval list at %s", tti_list_href, exc_info=True
             )
+            _keep_previous_schedule(rc_state, previous)
     return rc_state
 
 
+def _keep_previous_schedule(
+    rc_state: TariffRateComponentState, previous: TariffRateComponentState | None
+) -> None:
+    """Replace *rc_state*'s schedule with the one from *previous*, or empty it."""
+    if previous is None:
+        rc_state.time_tariff_intervals = []
+        return
+    rc_state.time_tariff_intervals = list(previous.time_tariff_intervals)
+    rc_state.tti_list_subscribable = previous.tti_list_subscribable
+
+
 async def _discover_tariff_profile(
-    client: Sep2Client, tp: Any, tp_href: str, fsa_href: str | None
+    client: Sep2Client,
+    tp: Any,
+    tp_href: str,
+    fsa_href: str | None,
+    previous: TariffProfileState | None = None,
 ) -> TariffProfileState:
     """Discover a single TariffProfile's RateComponents and interval schedule.
 
     Prices (ConsumptionTariffInterval) are not fetched here -- they are pulled
     on demand when an interval is processed, via each interval's
     ``consumption_tariff_interval_list_link``.
+
+    *previous* is the last read of this profile. When the RateComponent list
+    read fails, its RateComponents are kept, and each RateComponent whose
+    interval list read fails keeps its previous schedule.
     """
     primacy = tp.primacy.value if tp.primacy is not None else 0
     tp_state = TariffProfileState(
         profile=tp, href=tp_href, primacy=primacy, discovered_from_fsa_href=fsa_href
     )
+    previous_rcs = {rc.href: rc for rc in previous.rate_components} if previous else {}
     rc_list_href = _extract_href(tp.rate_component_list_link)
     if rc_list_href:
         try:
             rc_pages = await client.get_list(rc_list_href, RateComponentList)
+            rate_components: list[TariffRateComponentState] = []
             for rc_page in rc_pages:
                 for rc in rc_page.rate_component:
                     if not rc.href:
                         continue
-                    rc_state = await _discover_rate_component(client, rc)
-                    tp_state.rate_components.append(rc_state)
+                    rate_components.append(
+                        await _discover_rate_component(client, rc, previous_rcs.get(rc.href))
+                    )
+            tp_state.rate_components = rate_components
         except Sep2PayloadError as exc:
             logger.warning("Skipping RateComponent list for tariff %s: %s", tp_href, exc)
+            tp_state.rate_components = list(previous_rcs.values())
         except Exception:
             logger.warning("Failed to parse RateComponent list at %s", rc_list_href, exc_info=True)
+            tp_state.rate_components = list(previous_rcs.values())
     return tp_state
 
 
-async def _discover_tariffs_for_fsa(client: Sep2Client, fsa: Any, state: DiscoveredState) -> None:
-    """Follow an FSA's ``TariffProfileListLink`` and populate ``state.tariff_profiles``.
+async def _discover_tariffs_for_fsa(
+    client: Sep2Client,
+    fsa: Any,
+    state: DiscoveredState,
+    profiles: dict[str, TariffProfileState] | None = None,
+    previous: Mapping[str, TariffProfileState] | None = None,
+) -> bool:
+    """Follow an FSA's ``TariffProfileListLink`` and add its profiles to *profiles*.
 
-    Opt-in: the caller only invokes this when ``state.pricing_enabled`` is set.
-    A missing link is a no-op (the FSA doesn't advertise pricing).
+    *profiles* defaults to ``state.tariff_profiles``. *previous* holds the
+    last read of each profile, which a failed read of one of its lists keeps
+    (see :func:`_discover_tariff_profile`). Opt-in: the caller only invokes
+    this when ``state.pricing_enabled`` is set. A missing link is a no-op (the
+    FSA doesn't advertise pricing).
+
+    Return False when the TariffProfileList read failed, so the caller cannot
+    tell which profiles the server still serves.
     """
+    if profiles is None:
+        profiles = state.tariff_profiles
     tp_list_href = _extract_href(fsa.tariff_profile_list_link)
     if not tp_list_href:
-        return
+        return True
     try:
         tp_pages = await client.get_list(tp_list_href, TariffProfileList)
     except Sep2ProtocolError as exc:
@@ -417,11 +531,11 @@ async def _discover_tariffs_for_fsa(client: Sep2Client, fsa: Any, state: Discove
                 tp_list_href,
                 exc.status_code,
             )
-            return
+            return False
         raise
     except Sep2PayloadError as exc:
         logger.warning("Skipping TariffProfileList at %s: %s", tp_list_href, exc)
-        return
+        return False
 
     for tp_page in tp_pages:
         if "tariff" not in state.poll_rates and tp_page.poll_rate is not None:
@@ -433,11 +547,14 @@ async def _discover_tariffs_for_fsa(client: Sep2Client, fsa: Any, state: Discove
             # at the same /tp), so skip profiles already discovered from an
             # earlier FSA: avoids re-fetching the RateComponent/interval subtree
             # and keeps discovered_from_fsa_href deterministic (first FSA wins).
-            if not tp.href or tp.href in state.tariff_profiles:
+            if not tp.href or tp.href in profiles:
                 continue
-            state.tariff_profiles[tp.href] = await _discover_tariff_profile(
-                client, tp, tp.href, fsa.href
+            tp_state = await _discover_tariff_profile(
+                client, tp, tp.href, fsa.href, previous.get(tp.href) if previous else None
             )
+            tp_state.tp_list_href = tp_list_href
+            profiles[tp.href] = tp_state
+    return True
 
 
 async def _discover_programs_from_pages(
@@ -851,9 +968,11 @@ async def _refresh_curves_for_program(client: Sep2Client, derp_state: DerProgram
     cached curves are available.
     """
     curve_list_href = _extract_href(derp_state.program.dercurve_list_link)
+    ticket = _start_read()
     if not curve_list_href:
         # Server removed the curve list link or never had one; clear cache.
-        derp_state.der_curves.clear()
+        if _read_lands(derp_state, "der_curves", ticket):
+            derp_state.der_curves = []
         return
     try:
         curve_pages = await client.get_list(curve_list_href, DercurveList)
@@ -878,9 +997,8 @@ async def _refresh_curves_for_program(client: Sep2Client, derp_state: DerProgram
         )
         return
 
-    derp_state.der_curves.clear()
-    for curve_page in curve_pages:
-        derp_state.der_curves.extend(curve_page.dercurve)
+    if _read_lands(derp_state, "der_curves", ticket):
+        derp_state.der_curves = [curve for page in curve_pages for curve in page.dercurve]
 
 
 async def refresh_der_controls(client: Sep2Client, state: DiscoveredState) -> None:
@@ -896,16 +1014,19 @@ async def refresh_der_controls(client: Sep2Client, state: DiscoveredState) -> No
     for _, derp_state in list(state.der_programs.items()):
         # Refresh DefaultDERControl
         dderc_href = _extract_href(derp_state.program.default_dercontrol_link)
+        ticket = _start_read()
         if dderc_href:
             try:
                 dderc = await client.get(dderc_href, DefaultDercontrol)
-                derp_state.default_dercontrol = dderc
+                if _read_lands(derp_state, "default_dercontrol", ticket):
+                    derp_state.default_dercontrol = dderc
             except Sep2ProtocolError as exc:
                 if exc.status_code in (404, 204):
                     logger.debug(
                         "DDERC at %s %s on refresh", dderc_href, _absent_reason(exc.status_code)
                     )
-                    derp_state.default_dercontrol = None
+                    if _read_lands(derp_state, "default_dercontrol", ticket):
+                        derp_state.default_dercontrol = None
                 else:
                     raise
             except Sep2PayloadError as exc:
@@ -916,7 +1037,7 @@ async def refresh_der_controls(client: Sep2Client, state: DiscoveredState) -> No
                     dderc_href,
                     exc_info=True,
                 )
-        else:
+        elif _read_lands(derp_state, "default_dercontrol", ticket):
             # Server removed the DefaultDERControl link — clear cached value
             derp_state.default_dercontrol = None
 
@@ -930,8 +1051,17 @@ async def refresh_der_controls(client: Sep2Client, state: DiscoveredState) -> No
         if not derc_list_href:
             continue
 
+        ticket = _start_read()
         try:
-            derc_pages = await client.get_list(derc_list_href, DercontrolList)
+            derc_pages = await client.get_list(
+                derc_list_href, DercontrolList, absent_as_empty=False
+            )
+        except Sep2ListNotFoundError:
+            # Not a list served empty: a server restarting can answer 404 for a
+            # moment. Keep the controls held. A program the server removed is
+            # dropped by the DERProgram list refresh.
+            logger.debug("DERC list at %s not found (HTTP 404) during refresh", derc_list_href)
+            continue
         except Sep2ProtocolError as exc:
             if _paging_fault(exc):
                 logger.error(
@@ -952,10 +1082,7 @@ async def refresh_der_controls(client: Sep2Client, state: DiscoveredState) -> No
             )
             continue
 
-        derp_state.der_controls.clear()
-        for derc_page in derc_pages:
-            derp_state.der_controls.extend(derc_page.dercontrol)
-        derp_state.der_controls_complete = True
+        _store_der_controls(derp_state, derc_pages, ticket)
 
     logger.debug("Refreshed DER controls for %d programs", len(state.der_programs))
 
@@ -973,6 +1100,8 @@ async def refresh_der_controls_for_program(
     a poll carries on. ``strict`` raises it instead, for a caller that hands
     the failure back to whoever asked, so the request can be retried. A
     DefaultDERControl the server reports absent (404, 204) is not a failure.
+    A DERControl list that answers 404 keeps the controls held; ``strict``
+    raises that too, since the notified update was not read.
     """
     derp_state = state.der_programs.get(program_href)
     if derp_state is None:
@@ -981,10 +1110,12 @@ async def refresh_der_controls_for_program(
 
     # Refresh DefaultDERControl
     dderc_href = _extract_href(derp_state.program.default_dercontrol_link)
+    ticket = _start_read()
     if dderc_href:
         try:
             dderc = await client.get(dderc_href, DefaultDercontrol)
-            derp_state.default_dercontrol = dderc
+            if _read_lands(derp_state, "default_dercontrol", ticket):
+                derp_state.default_dercontrol = dderc
         except Sep2ProtocolError as exc:
             if exc.status_code in (404, 204):
                 logger.debug(
@@ -992,7 +1123,8 @@ async def refresh_der_controls_for_program(
                     dderc_href,
                     _absent_reason(exc.status_code),
                 )
-                derp_state.default_dercontrol = None
+                if _read_lands(derp_state, "default_dercontrol", ticket):
+                    derp_state.default_dercontrol = None
             else:
                 raise
         except Sep2PayloadError as exc:
@@ -1007,7 +1139,7 @@ async def refresh_der_controls_for_program(
                 dderc_href,
                 exc_info=True,
             )
-    else:
+    elif _read_lands(derp_state, "default_dercontrol", ticket):
         derp_state.default_dercontrol = None
 
     # Refresh DERCurve list before controls so any newly-referenced curves
@@ -1017,8 +1149,22 @@ async def refresh_der_controls_for_program(
     # Refresh DERControl list
     derc_list_href = _extract_href(derp_state.program.dercontrol_list_link)
     if derc_list_href:
+        ticket = _start_read()
         try:
-            derc_pages = await client.get_list(derc_list_href, DercontrolList)
+            derc_pages = await client.get_list(
+                derc_list_href, DercontrolList, absent_as_empty=False
+            )
+        except Sep2ListNotFoundError:
+            # Not a list served empty: a server restarting can answer 404 for a
+            # moment. Keep the controls held. A program the server removed is
+            # dropped by the DERProgram list refresh. Under ``strict`` the list
+            # was not read, so the caller is told and can retry the request.
+            if strict:
+                raise
+            logger.debug(
+                "DERC list at %s not found (HTTP 404) during targeted refresh", derc_list_href
+            )
+            return True
         except Sep2ProtocolError as exc:
             if _paging_fault(exc) and not strict:
                 logger.error(
@@ -1043,10 +1189,7 @@ async def refresh_der_controls_for_program(
             )
             return True
 
-        derp_state.der_controls.clear()
-        for derc_page in derc_pages:
-            derp_state.der_controls.extend(derc_page.dercontrol)
-        derp_state.der_controls_complete = True
+        _store_der_controls(derp_state, derc_pages, ticket)
 
     logger.debug("Targeted refresh complete for program %s", program_href)
     return True
@@ -1225,13 +1368,37 @@ async def refresh_tariffs(client: Sep2Client, state: DiscoveredState) -> None:
     picked up and expired ones drop out. No-op unless pricing is enabled. The
     walk dedupes within this refresh (the global tariff tree is reachable from
     every FSA), so each profile is fetched once.
+
+    The new tree is built in a separate dict and assigned when the walk
+    completes. Readers never see a partly built tree, and a walk that raises
+    leaves the previous tree in place.
+
+    Only a successful read removes anything. A list read that fails keeps
+    what the previous tree held below it, so a transient failure does not end
+    a live price. Each TariffProfileList is read once per refresh, however
+    many FSAs link to it, so a failed second read cannot undo a removal the
+    first read confirmed.
     """
     if not state.pricing_enabled:
         return
-    state.tariff_profiles.clear()
-    for edev_state in state.end_devices.values():
-        for fsa in edev_state.fsa_list:
-            await _discover_tariffs_for_fsa(client, fsa, state)
+    previous = state.tariff_profiles
+    profiles: dict[str, TariffProfileState] = {}
+    # TariffProfileList href -> whether this refresh read it successfully.
+    list_reads: dict[str, bool] = {}
+    for edev_state in list(state.end_devices.values()):
+        for fsa in list(edev_state.fsa_list):
+            tp_list_href = _extract_href(fsa.tariff_profile_list_link)
+            if tp_list_href is None or tp_list_href in list_reads:
+                continue
+            list_reads[tp_list_href] = await _discover_tariffs_for_fsa(
+                client, fsa, state, profiles, previous
+            )
+    for href, tp_state in previous.items():
+        # A profile missing from this walk may still be served when the list
+        # it came from could not be read.
+        if href not in profiles and list_reads.get(tp_state.tp_list_href or "") is False:
+            profiles[href] = tp_state
+    state.tariff_profiles = profiles
 
 
 async def refresh_der_programs(
