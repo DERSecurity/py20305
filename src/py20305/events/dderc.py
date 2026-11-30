@@ -67,9 +67,10 @@ class DdercTracker:
 
         ``modes`` is what this write would carry. The same default is written
         again when that includes a mode no earlier write of it carried, which is
-        what happens when a mode an event was holding is released. Without it,
-        or when the earlier writes did not record their modes, only the mRID
-        decides.
+        what happens when a mode an event was holding is released. It is also
+        written once when the earlier write recorded no modes, as one restored
+        from an older saved state does, so that its modes are known to the
+        cross-program check. Without ``modes``, only the mRID decides.
 
         ``content`` is a digest of the default's content. The default is written
         again when it differs from the digest recorded for the same mRID: the
@@ -109,7 +110,9 @@ class DdercTracker:
             return True
         if content is not None and content != existing.content:
             return True
-        return modes is not None and existing.modes is not None and not modes <= existing.modes
+        if modes is None:
+            return False
+        return existing.modes is None or not modes <= existing.modes
 
     def record_application(
         self,
@@ -149,10 +152,12 @@ class DdercTracker:
         for key in to_remove:
             del self._applied[key]
 
-    def entries_for(self, lfdi: bytes) -> list[tuple[str, bytes, int, bytes | None]]:
-        """Return ``(derp_path, mrid, primacy, content)`` for each DDERC applied to ``lfdi``."""
+    def entries_for(
+        self, lfdi: bytes
+    ) -> list[tuple[str, bytes, int, bytes | None, frozenset[str] | None]]:
+        """Return ``(derp_path, mrid, primacy, content, modes)`` per DDERC applied to ``lfdi``."""
         return [
-            (path, entry.mrid, entry.primacy, entry.content)
+            (path, entry.mrid, entry.primacy, entry.content, entry.modes)
             for (who, path), entry in self._applied.items()
             if who == lfdi
         ]

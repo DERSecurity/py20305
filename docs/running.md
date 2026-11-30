@@ -477,8 +477,9 @@ is active on it.
 ## A control the device cannot apply
 
 A DERControl may name modes the device's connector does not implement. The
-client applies the modes it can and skips the rest. When the connector
-implements none of the modes a control names, nothing is applied, so the client
+client applies the modes it can and skips the rest, including a mode the
+connector declines when it tries to apply it. When the connector implements or
+accepts none of the modes a control names, nothing is applied, so the client
 does not report the event as started. It answers with status 251 (Not
 Supported), or 252 for a server on the 2018 edition, where 251 is reserved. For
 a group of devices under one EndDevice, the answer is a rejection only when

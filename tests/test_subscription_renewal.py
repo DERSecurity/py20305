@@ -426,11 +426,20 @@ class TestDuplicateNotification:
         mgr.forget_notification("/derp")
         assert mgr.followup_delay("/derp") is None
 
-    def test_followup_skipped_once_for_ancestry_entry(self, mgr: SubscriptionManager):
-        """The first notification a targeted fetch suppressed needs no follow-up; later ones do."""
+    def test_a_parent_notification_suppressed_by_ancestry_gets_a_followup(
+        self, mgr: SubscriptionManager
+    ):
+        """A targeted DERControlList fetch does not read the DERProgram.
+
+        The server may have changed the program or its default in the same
+        burst, so the suppressed parent notification is re-polled when the
+        window ends.
+        """
         mgr.record_notification_ancestry("/edev/1/derp/3/derc")
-        assert mgr.followup_delay("/edev/1/derp") is None
-        assert mgr.followup_delay("/edev/1/derp") is not None
+        assert mgr.is_duplicate_notification("/edev/1/derp")
+        delay = mgr.followup_delay("/edev/1/derp")
+        assert delay is not None
+        assert 0 < delay <= mgr._DEDUP_WINDOW
 
 
 class TestNotificationAncestryDedup:

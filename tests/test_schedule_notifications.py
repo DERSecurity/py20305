@@ -213,3 +213,82 @@ class TestRelayOrdering:
         slow.release.set()
         await asyncio.gather(older, newer)
         assert slow.finished == ["active", "completed"]
+
+    @pytest.mark.asyncio
+    async def test_newer_relay_waits_for_an_older_relay_resolving_a_shared_device(self):
+        """A connector gets a stream in relay order even when resolution is slow.
+
+        The older relay targets A and B and is still resolving B when a newer
+        relay for A alone arrives. A must still receive "active" before
+        "completed".
+        """
+        a, b = "a" * 40, "b" * 40
+        conn_a, conn_b = _RecordingConnector(), _RecordingConnector()
+        gate = asyncio.Event()
+        registry = Mock()
+
+        def get_connector(lfdi: str):
+            proxy = Mock()
+            if lfdi == b:
+
+                async def slow_resolve():
+                    await gate.wait()
+                    return conn_b
+
+                proxy.aresolve = slow_resolve
+            else:
+                proxy.aresolve = AsyncMock(return_value=conn_a)
+            return proxy
+
+        registry.get_connector.side_effect = get_connector
+        dispatcher = ConnectorDispatcher(registry, lambda h: None)
+
+        older = asyncio.create_task(
+            dispatcher.relay_schedule_notification([a, b], _notif("price", "active"))
+        )
+        await asyncio.sleep(0)
+        newer = asyncio.create_task(
+            dispatcher.relay_schedule_notification([a], _notif("price", "completed"))
+        )
+        await asyncio.sleep(0.05)
+        gate.set()
+        await asyncio.gather(older, newer)
+
+        assert [n.transition for n in conn_a.received] == ["active", "completed"]
+        assert [n.transition for n in conn_b.received] == ["active"]
+
+    @pytest.mark.asyncio
+    async def test_relay_for_other_devices_does_not_wait_for_a_slow_resolution(self):
+        """A slow resolution delays only relays that share one of its devices."""
+        a, b = "a" * 40, "b" * 40
+        conn_a, conn_b = _RecordingConnector(), _RecordingConnector()
+        gate = asyncio.Event()
+        registry = Mock()
+
+        def get_connector(lfdi: str):
+            proxy = Mock()
+            if lfdi == a:
+
+                async def slow_resolve():
+                    await gate.wait()
+                    return conn_a
+
+                proxy.aresolve = slow_resolve
+            else:
+                proxy.aresolve = AsyncMock(return_value=conn_b)
+            return proxy
+
+        registry.get_connector.side_effect = get_connector
+        dispatcher = ConnectorDispatcher(registry, lambda h: None)
+
+        older = asyncio.create_task(
+            dispatcher.relay_schedule_notification([a], _notif("price", "active"))
+        )
+        await asyncio.sleep(0)
+        await asyncio.wait_for(
+            dispatcher.relay_schedule_notification([b], _notif("price", "completed")), 1
+        )
+        assert [n.transition for n in conn_b.received] == ["completed"]
+        gate.set()
+        await older
+        assert [n.transition for n in conn_a.received] == ["active"]

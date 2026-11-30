@@ -702,6 +702,33 @@ class TestHandoverEdgeCases:
         finally:
             await b.shutdown()
 
+    async def test_a_default_is_handed_over_with_the_modes_it_wrote(self):
+        store = MemoryEventStateStore()
+        lfdi = b"" * 20
+        state = _state("/edev/1", lfdi, [])
+        state.der_programs["/derp/1"].default_dercontrol = DefaultDercontrol(
+            m_rid=MRidtype(value=b" " * 16),
+            dercontrol_base=DercontrolBase(op_mod_max_lim_w=PerCentControlType(value=5000)),
+        )
+        a = _processor(state, store)
+        try:
+            await a.process_controls("/derp/1")
+            await a.release_devices(["/edev/1"])
+        finally:
+            await a.shutdown()
+        saved = store.load_device("/edev/1")
+        assert saved is not None
+        assert saved["defaults"][0]["modes"] == ["op_mod_max_lim_w"]
+
+        b = _processor(_state("/edev/1", lfdi, []), store)
+        try:
+            b.load_devices(["/edev/1"])
+
+            entries = b._dderc_tracker.entries_for(lfdi)
+            assert [entry[4] for entry in entries] == [frozenset({"op_mod_max_lim_w"})]
+        finally:
+            await b.shutdown()
+
     async def test_a_restored_event_past_its_end_is_not_applied(self):
         store = MemoryEventStateStore()
         lfdi = b"\x01" * 20

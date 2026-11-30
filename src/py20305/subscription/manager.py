@@ -229,13 +229,9 @@ class SubscriptionManager:
             store = MemorySubscriptionStore()
         self._store: SubscriptionStore = store
         self._notifications: deque[StoredNotification] = deque(maxlen=max_notifications)
-        self._dedup_cache: dict[str, float] = {}
         # time.monotonic() of the last processed notification per resource. The
         # monotonic clock keeps a wall-clock step from stretching the window.
-        # Dedup entries written by record_notification_ancestry() rather than by a
-        # processed notification. The targeted fetch already covered the change the
-        # first suppressed notification reports, so that one needs no follow-up.
-        self._dedup_by_ancestry: set[str] = set()
+        self._dedup_cache: dict[str, float] = {}
         # Resources the server has cancelled (status=1) -- auto-subscribe skips
         # these so we honour the cancellation (poll-only) instead of immediately
         # re-subscribing. Persists across rediscovery; cleared only on a genuine
@@ -1306,24 +1302,22 @@ class SubscriptionManager:
         if last is not None and now - last < self._DEDUP_WINDOW:
             return True
         self._dedup_cache[resource_href] = now
-        self._dedup_by_ancestry.discard(resource_href)
         return False
 
     def followup_delay(self, resource_href: str) -> float | None:
         """Return the seconds until a suppressed notification's follow-up re-poll is due.
 
         The follow-up is due when the dedup window of ``resource_href`` ends.
-        Return None when no follow-up is needed: the resource has no dedup entry,
-        or the entry comes from a targeted fetch (see
-        :meth:`record_notification_ancestry`) and this is the first notification
-        it suppressed. That fetch already read the change; a later suppressed
-        notification may report a newer one and gets a follow-up.
+        Return None when the resource has no dedup entry.
+
+        An entry written by :meth:`record_notification_ancestry` gets a
+        follow-up too. The targeted fetch behind it read the DERControlList,
+        not the DERProgram, and the server may have changed the program or its
+        default in the same burst. No resource version is available to prove
+        the change was already read.
         """
         last = self._dedup_cache.get(resource_href)
         if last is None:
-            return None
-        if resource_href in self._dedup_by_ancestry:
-            self._dedup_by_ancestry.discard(resource_href)
             return None
         return max(0.0, last + self._DEDUP_WINDOW - time.monotonic())
 
@@ -1334,7 +1328,6 @@ class SubscriptionManager:
         window is processed rather than skipped as a duplicate.
         """
         self._dedup_cache.pop(resource_href, None)
-        self._dedup_by_ancestry.discard(resource_href)
 
     def record_notification_ancestry(self, resource_href: str) -> None:
         """Record program-scope parent paths in dedup cache after a targeted fetch.
@@ -1342,7 +1335,9 @@ class SubscriptionManager:
         When a targeted fetch for /edev/1/derp/3/derc succeeds, record ancestor
         paths up to and including /derp (/edev/1/derp/3, /edev/1/derp) so that
         the server's same-batch DERProgram and DERProgramList notifications
-        are suppressed within the dedup window.
+        are not re-polled at once. Each one suppressed schedules a single
+        follow-up re-poll when the window ends (see :meth:`followup_delay`), so
+        a change to the program in the same burst is still read.
 
         Walk stops at /derp. FSAList (/edev/.../fsa, /edev/.../fsa/N) and
         EndDeviceList (/edev, /edev/N) ancestors represent independent structural
@@ -1356,6 +1351,5 @@ class SubscriptionManager:
         for i in range(len(parts) - 1, 0, -1):
             parent = "/" + "/".join(parts[:i])
             self._dedup_cache[parent] = now
-            self._dedup_by_ancestry.add(parent)
             if parts[i - 1] == "derp":
                 break

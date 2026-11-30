@@ -2081,8 +2081,9 @@ class EventProcessor:
                     "mrid": mrid.hex(),
                     "primacy": primacy,
                     "content": content.hex() if content is not None else None,
+                    "modes": sorted(modes) if modes is not None else None,
                 }
-                for path, mrid, primacy, content in self._dderc_tracker.entries_for(lfdi)
+                for path, mrid, primacy, content, modes in self._dderc_tracker.entries_for(lfdi)
             ],
             "comms_loss": {
                 "active": self._comms_loss.active,
@@ -2231,12 +2232,16 @@ class EventProcessor:
                 self._merge_event(dev_href, entry)
             for entry in snapshot.get("defaults", []):
                 content = entry.get("content")
+                # A snapshot from an older release has no modes. The default is
+                # then written once more so its modes are recorded.
+                modes = entry.get("modes")
                 self._dderc_tracker.record_application(
                     lfdi,
                     entry["program_href"],
                     bytes.fromhex(entry["mrid"]),
                     entry["primacy"],
-                    content=bytes.fromhex(content) if content else None,
+                    frozenset(modes) if modes is not None else None,
+                    bytes.fromhex(content) if content else None,
                 )
             resume_after = snapshot.get("comms_loss", {}).get("resume_after")
             if resume_after is not None:

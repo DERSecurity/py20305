@@ -204,10 +204,10 @@ class TestInitialModes:
         t.record_application(self.LFDI, "/derp/1", b"\xbb" * 16, 5, frozenset({"a"}))
         assert t.should_apply_initial(self.LFDI, "/derp/1", b"\xbb" * 16, 5, frozenset({"b"}))
 
-    def test_without_recorded_modes_only_the_mrid_decides(self):
+    def test_without_modes_to_compare_only_the_mrid_decides(self):
         t = DdercTracker()
-        t.record_application(self.LFDI, "/derp/1", self.MRID, 5)
-        assert not t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}))
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}))
+        assert not t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5)
 
 
 class TestInitialContent:
@@ -242,3 +242,32 @@ class TestInitialContent:
         assert t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, content=b"new")
         t.record_application(self.LFDI, "/derp/1", self.MRID, 5, content=b"new")
         assert not t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, content=b"new")
+
+
+class TestRestoredModes:
+    """A default handed over keeps the modes it wrote, or records them once."""
+
+    LFDI = b"\x01" * 20
+    MRID = b"\xaa" * 16
+
+    def test_entries_report_the_modes_each_default_wrote(self):
+        t = DdercTracker()
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"c")
+        assert t.entries_for(self.LFDI) == [("/derp/1", self.MRID, 5, b"c", frozenset({"a"}))]
+
+    def test_a_default_restored_without_modes_is_written_once_to_record_them(self):
+        t = DdercTracker()
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, content=b"c")
+        assert t.should_apply_initial(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"c")
+        t.record_application(self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"c")
+        assert not t.should_apply_initial(
+            self.LFDI, "/derp/1", self.MRID, 5, frozenset({"a"}), b"c"
+        )
+
+    def test_a_restored_higher_priority_default_lets_a_disjoint_lower_one_through(self):
+        """The higher-priority default keeps its modes, so the cross-program check passes."""
+        t = DdercTracker()
+        t.record_application(self.LFDI, "/derp/high", self.MRID, 1, frozenset({"a"}), b"h")
+        assert t.should_apply_initial(
+            self.LFDI, "/derp/low", b"\xbb" * 16, 5, frozenset({"b"}), b"l"
+        )

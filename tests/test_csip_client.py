@@ -1023,8 +1023,13 @@ class TestRouteDefaultNotification:
             mock_repoll.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_parent_notification_suppressed_after_targeted_fetch(self):
-        """After targeted fetch of /derc, a subsequent /derp notification is suppressed."""
+    async def test_parent_notification_after_targeted_fetch_is_re_polled_after_the_window(self):
+        """A /derp notification after a targeted /derc fetch is deferred, not dropped.
+
+        The targeted fetch reads only the DERControlList. The DERProgram
+        notification is not re-polled at once, but a follow-up re-polls the
+        program list when the dedup window ends, in case its default changed.
+        """
         client = CsipClient("https://example.com")
         # Use a real SubscriptionManager so dedup cache actually works
         mgr = SubscriptionManager(
@@ -1041,9 +1046,13 @@ class TestRouteDefaultNotification:
         ):
             # Notification 1: DERControlList → targeted fetch succeeds, records ancestry
             await client._route_default_notification("/edev/1/fsa/1/derp/3/derc")
-            # Notification 2: DERProgramList → should be suppressed by ancestry dedup
+            # Notification 2: DERProgramList → deferred by ancestry dedup
+            mgr._DEDUP_WINDOW = 0.05
             await client._handle_notification(_make_notification("/edev/1/fsa/1/derp", status=0))
             mock_full.assert_not_awaited()
+            await asyncio.sleep(0.3)
+            mock_full.assert_awaited_once()
+        await client.shutdown()
 
     @pytest.mark.asyncio
     async def test_parent_not_suppressed_without_targeted_fetch(
@@ -1405,8 +1414,13 @@ class TestSuppressedNotificationFollowup:
         assert client._notification_followups == {}
 
     @pytest.mark.asyncio
-    async def test_notification_covered_by_targeted_fetch_gets_no_followup(self):
-        """The parent notification a targeted fetch already read is not re-polled."""
+    async def test_parent_notifications_after_a_targeted_fetch_share_one_followup(self):
+        """Parent notifications a targeted fetch suppressed are re-polled once.
+
+        The targeted fetch reads the DERControlList, not the DERProgram, so the
+        program list is re-polled when the window ends. Further parent
+        notifications in the window join that re-poll.
+        """
         client = _client_with_short_dedup_window()
         control = _make_notification("/edev/1/fsa/1/derp/3/derc", status=0)
         program_list = _make_notification("/edev/1/fsa/1/derp", status=0)
@@ -1419,13 +1433,8 @@ class TestSuppressedNotificationFollowup:
         ):
             await client._handle_notification(control)
             await client._handle_notification(program_list)
-            await asyncio.sleep(0.5)
+            await client._handle_notification(program_list)
             mock_full.assert_not_awaited()
-
-            # A second parent notification in the window may report a newer change.
-            await client._handle_notification(control)
-            await client._handle_notification(program_list)
-            await client._handle_notification(program_list)
             await asyncio.sleep(0.5)
             mock_full.assert_awaited_once()
 
