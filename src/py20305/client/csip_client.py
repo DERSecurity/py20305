@@ -1401,20 +1401,32 @@ class CsipClient:
         """Refresh the DER programs and their controls, then process the controls.
 
         Waits for a running rediscovery to finish rebuilding the state first.
+        After a failed rediscovery the state is partial, so the programs are not
+        refreshed or pruned: only the controls of the programs already known are.
         """
         async with self._program_state_lock:
-            logger.debug(
-                "Polling derp: refreshing DER programs for %d end devices",
-                len(self._state.end_devices),
-            )
-            withdrawn: list[tuple[str, str]] = []
-            removed_programs = (
-                await refresh_der_programs(self._http, self._state, withdrawn=withdrawn) or []
-            )
-            for program_href in removed_programs:
-                self._event_processor.cancel_program(program_href)
-                await self._event_processor.release_cancelled_program(program_href)
-            await self._event_processor.release_withdrawn_devices(withdrawn)
+            if self._rediscovery_error is not None:
+                # The last rediscovery failed partway, so the state holds only
+                # the EndDevices it walked. Pruning on it would cancel the
+                # events of programs on the rest. Leave program removal to the
+                # next rediscovery that completes.
+                logger.debug(
+                    "Polling derp: last rediscovery failed; refreshing the controls of "
+                    "known programs without pruning programs"
+                )
+            else:
+                logger.debug(
+                    "Polling derp: refreshing DER programs for %d end devices",
+                    len(self._state.end_devices),
+                )
+                withdrawn: list[tuple[str, str]] = []
+                removed_programs = (
+                    await refresh_der_programs(self._http, self._state, withdrawn=withdrawn) or []
+                )
+                for program_href in removed_programs:
+                    self._event_processor.cancel_program(program_href)
+                    await self._event_processor.release_cancelled_program(program_href)
+                await self._event_processor.release_withdrawn_devices(withdrawn)
             n_progs = len(self._state.der_programs)
             logger.debug("Polling derp: refreshing controls for %d programs", n_progs)
             await refresh_der_controls(self._http, self._state)

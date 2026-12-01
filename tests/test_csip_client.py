@@ -862,6 +862,39 @@ async def test_derp_poll_during_rediscovery_waits_and_keeps_the_program_events(
 
 
 @pytest.mark.asyncio
+async def test_derp_poll_after_a_failed_rediscovery_does_not_prune_programs(
+    client: CsipClient,
+):
+    """A failed rediscovery leaves a partial state; a later poll keeps its programs' events.
+
+    The walk failed before it reached the EndDevice that holds the program, so a
+    prune on that state would cancel the events of a program the server still
+    serves. The poll still processes the controls of the programs it knows.
+    """
+    client._state.end_devices["/edev/2"] = _end_device("/edev/2")
+    client._state.der_programs["/derp/1"] = None  # type: ignore[assignment]
+    _stub_event_processor(client)
+
+    async def failing_discover(_http: object, state: DiscoveredState, **_kwargs: object) -> None:
+        state.end_devices["/edev/1"] = _end_device("/edev/1")
+        state.der_programs["/derp/1"] = None  # type: ignore[assignment]
+        raise Sep2ConnectionError("connect failed after 3 attempts")
+
+    refresh = AsyncMock(return_value=["/derp/1"])
+    with (
+        patch("py20305.client.csip_client.discover", side_effect=failing_discover),
+        patch("py20305.client.csip_client.refresh_der_programs", refresh),
+        patch("py20305.client.csip_client.refresh_der_controls", new_callable=AsyncMock),
+    ):
+        assert not await client.trigger_rediscovery()
+        assert await client.poll_now() == 1
+
+    refresh.assert_not_awaited()
+    client._event_processor.cancel_program.assert_not_called()
+    client._event_processor.process_controls.assert_awaited_once_with("/derp/1")
+
+
+@pytest.mark.asyncio
 async def test_rediscovery_waits_for_a_derp_poll_in_flight_before_clearing_state(
     client: CsipClient,
 ):
