@@ -520,8 +520,38 @@ class TestNotificationForwarding:
             resp = await http.post("/notify", data=notification_xml("/edev", "/edev/0/sub/1"))
 
             assert resp.status == 503
+            assert "Retry-After" not in resp.headers
         finally:
             await http.close()
+
+    async def test_a_refused_hand_off_carries_retry_after_when_set(self):
+        refusals = [RuntimeError("queue unavailable")]
+
+        async def forward(_body: bytes) -> None:
+            if refusals:
+                raise refusals.pop()
+
+        server = NotificationServer(
+            host="127.0.0.1", port=0, tls=None, forward=forward, forward_retry_after=30
+        )
+        http = await self._listener(server)
+        body = notification_xml("/edev", "/edev/0/sub/1")
+        try:
+            refused = await http.post("/notify", data=body)
+            accepted = await http.post("/notify", data=body)
+
+            assert refused.status == 503
+            assert refused.headers["Retry-After"] == "30"
+            assert accepted.status == 201
+            assert "Retry-After" not in accepted.headers
+            assert server.forward_retry_after == 30
+        finally:
+            await http.close()
+
+    @pytest.mark.parametrize("value", [0, -5, 1.5, "30", True])
+    def test_a_retry_after_that_is_not_a_positive_whole_number_is_refused(self, value):
+        with pytest.raises(ValueError, match="forward_retry_after"):
+            NotificationServer(host="127.0.0.1", port=0, tls=None, forward_retry_after=value)
 
 
 class CountingLimiter:

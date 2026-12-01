@@ -112,6 +112,34 @@ class DerProgramState:
 
 
 @dataclass
+class AssignmentState:
+    """One FunctionSetAssignments a program-only client reads the DERPrograms of.
+
+    A client built with ``assignments`` (see
+    :class:`~py20305.client.csip_client.CsipClient`) walks no EndDevice. It
+    reads each FunctionSetAssignments it is given by href, the DERProgramList
+    that names, and every DERProgram on it. ``href`` may also be the
+    DeviceCapability's DERProgramListLink, which serves an EndDevice that has
+    no FunctionSetAssignments; ``fsa`` is then None.
+    """
+
+    href: str
+    #: The FunctionSetAssignments as last read; None before a successful read,
+    #: and for the DeviceCapability's DERProgramList.
+    fsa: FunctionSetAssignments1 | None = None
+    #: The DERProgramList the assignment names, or None when it names none.
+    derp_list_href: str | None = None
+    #: Whether the FunctionSetAssignments has been read. False after a failed
+    #: read, so the next program poll reads it again.
+    read: bool = False
+    #: Whether the DERProgramList has been read through at least once.
+    programs_read: bool = False
+    #: The DERPrograms the DERProgramList named when it was last read, in list order.
+    program_hrefs: list[str] = field(default_factory=list)
+    derp_list_subscribable: bool = False
+
+
+@dataclass
 class TariffRateComponentState:
     """State for a discovered RateComponent and its TimeTariffIntervals.
 
@@ -259,6 +287,10 @@ class DiscoveredState:
     #: Previous FSA hrefs per edev (Gap 3): tracks removals between polls
     previous_fsa_hrefs: dict[str, set[str]] = field(default_factory=dict)
 
+    #: The FunctionSetAssignments a program-only client reads, keyed by href.
+    #: Empty in any other client. See :class:`AssignmentState`.
+    assignments: dict[str, AssignmentState] = field(default_factory=dict)
+
     def clear(self) -> None:
         """Reset all discovered state for rediscovery."""
         self.dcap = None
@@ -278,6 +310,7 @@ class DiscoveredState:
         self.fsa_time.clear()
         self.fsa_time_hrefs.clear()
         self.previous_fsa_hrefs.clear()
+        self.assignments.clear()
 
     def programs_from_fsa(self, fsa_href: str) -> list[str]:
         """Return program hrefs discovered from a given FSA."""
