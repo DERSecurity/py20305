@@ -2067,6 +2067,20 @@ class CsipClient:
                 # Let a redelivery of this notification through the dedup window.
                 mgr.forget_notification(notification.subscribed_resource)
                 raise
+        elif notification.status == STATUS_CANCELLED and (
+            notification.subscription_uri
+            and not mgr.holds(notification.subscription_uri, notification.subscribed_resource)
+        ):
+            # Not a subscription this client holds: one it DELETEd itself (a
+            # server that removes a subscription sends status=1 even then), or a
+            # URI the client holds for another resource. Nothing of the client's
+            # was cancelled, so nothing is suppressed.
+            logger.info(
+                "Ignoring status=1 for %s: %s is not a subscription this client holds",
+                notification.subscribed_resource,
+                notification.subscription_uri,
+            )
+            return False
         elif notification.status == STATUS_CANCELLED:
             # Server cancelled with no further info (rule n, status=1). Honour it:
             # stop treating the sub as active and DON'T auto-re-subscribe -- fall

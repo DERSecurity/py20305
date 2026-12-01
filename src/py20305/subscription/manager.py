@@ -311,6 +311,20 @@ class SubscriptionManager:
         current = self._store.get(subscription_uri)
         return current is not None and current.status == "active"
 
+    def holds(self, subscription_uri: str, subscribed_resource: str) -> bool:
+        """Return whether ``subscription_uri`` is an active subscription to ``subscribed_resource``.
+
+        A notification that names a subscription the client no longer holds,
+        or holds for another resource, does not end any subscription of the
+        client's.
+        """
+        current = self._store.get(subscription_uri)
+        return (
+            current is not None
+            and current.status == "active"
+            and current.subscribed_resource == subscribed_resource
+        )
+
     @staticmethod
     def _refuse(action: str) -> None:
         """Log that ``action`` was skipped because this manager does not maintain the set."""
