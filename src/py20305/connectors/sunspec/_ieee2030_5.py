@@ -31,6 +31,7 @@ definitions.
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 from collections.abc import Callable, Mapping
@@ -349,8 +350,9 @@ def _negative(value: Any) -> Any:
 #: are. Fixed power factor is one SunSpec function and two IEEE 2030.5 controls,
 #: injecting (bit 5) and absorbing (bit 4), both written through model 704.
 #: Frequency-Watt is applied as the model 711 droop, opModFreqDroop (bit 8).
-#: Dynamic reactive current, the trip functions and scheduling have no control
-#: the connector applies, so no bit is reported for them.
+#: Each trip function is the ride-through curves of its model (707 to 710).
+#: Dynamic reactive current and scheduling have no control the connector
+#: applies, so no bit is reported for them.
 _CTRL_MODE_BITS: dict[int, tuple[int, ...]] = {
     0: (20,),  # MAX_W -> opModMaxLimW
     1: (7,),  # FIXED_W -> opModFixedW
@@ -358,8 +360,12 @@ _CTRL_MODE_BITS: dict[int, tuple[int, ...]] = {
     3: (4, 5),  # FIXED_PF -> opModFixedPFAbsorbW, opModFixedPFInjectW
     4: (23,),  # VOLT_VAR -> opModVoltVar
     5: (8,),  # FREQ_WATT -> opModFreqDroop
+    7: (17, 18, 19),  # LV_TRIP -> opModLVRTMayTrip, MomentaryCessation, MustTrip
+    8: (12, 13, 14),  # HV_TRIP -> opModHVRTMayTrip, MomentaryCessation, MustTrip
     9: (26,),  # WATT_VAR -> opModWattVar
     10: (24,),  # VOLT_WATT -> opModVoltWatt
+    12: (15, 16),  # LF_TRIP -> opModLFRTMayTrip, opModLFRTMustTrip
+    13: (10, 11),  # HF_TRIP -> opModHFRTMayTrip, opModHFRTMustTrip
 }
 
 
@@ -459,7 +465,38 @@ CORE_METHOD: dict[str, str] = {
     "opModLoadLimW": "update_load_lim",
     "opModConnect": "update_connect",
     "opModEnergize": "update_connect",
+    "opModLVRTMustTrip": "update_trip",
+    "opModLVRTMayTrip": "update_trip",
+    "opModLVRTMomentaryCessation": "update_trip",
+    "opModHVRTMustTrip": "update_trip",
+    "opModHVRTMayTrip": "update_trip",
+    "opModHVRTMomentaryCessation": "update_trip",
+    "opModLFRTMustTrip": "update_trip",
+    "opModLFRTMayTrip": "update_trip",
+    "opModHFRTMustTrip": "update_trip",
+    "opModHFRTMayTrip": "update_trip",
 }
+
+#: The SunSpec trip model and curve that each IEEE 2030.5 ride-through element
+#: sets. Models 707 (DERTripLV), 708 (DERTripHV), 709 (DERTripLF) and 710
+#: (DERTripHF) each hold a must-trip, a may-trip and a momentary-cessation curve
+#: in one curve set, so the elements of one model are written together. IEEE
+#: 2030.5 has no momentary-cessation element for frequency, so the MomCess curve
+#: of models 709 and 710 is never set here.
+TRIP_CURVE: dict[str, tuple[int, str]] = {
+    "opModLVRTMustTrip": (707, "MustTrip"),
+    "opModLVRTMayTrip": (707, "MayTrip"),
+    "opModLVRTMomentaryCessation": (707, "MomCess"),
+    "opModHVRTMustTrip": (708, "MustTrip"),
+    "opModHVRTMayTrip": (708, "MayTrip"),
+    "opModHVRTMomentaryCessation": (708, "MomCess"),
+    "opModLFRTMustTrip": (709, "MustTrip"),
+    "opModLFRTMayTrip": (709, "MayTrip"),
+    "opModHFRTMustTrip": (710, "MustTrip"),
+    "opModHFRTMayTrip": (710, "MayTrip"),
+}
+#: The curves of one SunSpec trip curve set, in model order.
+TRIP_CURVES: tuple[str, ...] = ("MustTrip", "MayTrip", "MomCess")
 
 #: The core parameters that turn each function off.
 DISABLE: dict[str, dict[str, Any]] = {
@@ -495,6 +532,20 @@ def _curve_points(curve: Mapping[str, Any]) -> tuple[list[float], list[float]]:
         [p["xvalue"] * (10**x_mult) for p in points],
         [p["yvalue"] * (10**y_mult) for p in points],
     )
+
+
+def _trip_curve(curve: Mapping[str, Any]) -> dict[str, list[float]]:
+    """Return a ride-through curve's points as levels and durations.
+
+    Each point's x value is a duration in seconds, and its y value a voltage in
+    effective percent of nominal or a frequency in hertz (IEEE 2030.5-2023, the
+    opMod*RT* elements and 10.10.4.3.2). SunSpec models 707 to 710 take the same
+    quantities: ``V`` in percent of nominal or ``Hz``, and ``Tms`` in seconds. The
+    curve's ``yRefType`` does not change what y means for these curves, so it is
+    not read.
+    """
+    seconds, levels = _curve_points(curve)
+    return {"levels": levels, "seconds": seconds}
 
 
 def _ramps(curve: Mapping[str, Any]) -> dict[str, Any]:
@@ -619,14 +670,18 @@ class Controls:
     """Turn each IEEE 2030.5 control element into the core's write for one device.
 
     Stateful where one write carries more than one element: the two fixed
-    power factors share one write, and the connect state is
-    ``opModConnect`` AND ``opModEnergize``. The write carries the latest
-    value of each part. A control's ``rampTms`` is not applied.
+    power factors share one write, the connect state is ``opModConnect`` AND
+    ``opModEnergize``, and the ride-through curves of one trip model share one
+    curve set. The write carries the latest value of each part. A control's
+    ``rampTms`` is not applied.
     """
 
     def __init__(self) -> None:
         self._pf: dict[str, dict[str, Any]] = {"inj": {"mode": 0}, "abs": {"mode": 0}}
         self._connect: dict[str, bool] = {"opModConnect": True, "opModEnergize": True}
+        #: The curve in force for each part of each trip model; None when no
+        #: element sets that part.
+        self._trip: dict[int, dict[str, dict[str, list[float]] | None]] = {}
         self._ramp_noted = False
 
     def translate(self, element: str, params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -645,6 +700,16 @@ class Controls:
         if method == "update_connect":
             self._connect[element] = bool(value) if enabled else True
             return method, {"connected": all(self._connect.values())}
+        if method == "update_trip":
+            model_id, part = TRIP_CURVE[element]
+            curve = _trip_curve(value) if enabled and value else None
+            parts = self._trip.setdefault(model_id, dict.fromkeys(TRIP_CURVES))
+            parts[part] = curve
+            return method, {
+                "model": model_id,
+                "element": element,
+                "curves": {name: copy.deepcopy(points) for name, points in parts.items()},
+            }
         if not enabled:
             return method, dict(DISABLE[method])
         if params.get("rampTms") is not None and not self._ramp_noted:
@@ -660,6 +725,8 @@ class Controls:
 __all__ = [
     "CORE_METHOD",
     "DISABLE",
+    "TRIP_CURVE",
+    "TRIP_CURVES",
     "Controls",
     "alarm_status",
     "connect_status",

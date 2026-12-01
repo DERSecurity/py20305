@@ -194,11 +194,15 @@ def test_settings_take_their_element_names() -> None:
         (1 << 3, {4, 5}),  # FIXED_PF -> opModFixedPFAbsorbW, opModFixedPFInjectW
         (1 << 4, {23}),  # VOLT_VAR -> opModVoltVar
         (1 << 5, {8}),  # FREQ_WATT -> opModFreqDroop
+        (1 << 7, {17, 18, 19}),  # LV_TRIP -> the three LVRT curves
+        (1 << 8, {12, 13, 14}),  # HV_TRIP -> the three HVRT curves
         (1 << 9, {26}),  # WATT_VAR -> opModWattVar
         (1 << 10, {24}),  # VOLT_WATT -> opModVoltWatt
-        # Dynamic reactive current, the trip functions and scheduling have no
-        # control the connector applies.
-        ((1 << 6) | (1 << 7) | (1 << 8) | (1 << 11) | (1 << 12) | (1 << 13), set()),
+        (1 << 12, {15, 16}),  # LF_TRIP -> opModLFRTMayTrip, opModLFRTMustTrip
+        (1 << 13, {10, 11}),  # HF_TRIP -> opModHFRTMayTrip, opModHFRTMustTrip
+        # Dynamic reactive current and scheduling have no control the
+        # connector applies.
+        ((1 << 6) | (1 << 11), set()),
         (0, set()),
     ],
 )
@@ -487,6 +491,10 @@ def test_every_writable_element_has_its_own_method() -> None:
         ("opModVoltVar", "update_op_mod_volt_var"),
         ("opModConnect", "update_op_mod_connect"),
         ("opModGenLimW", "update_op_mod_gen_lim_w"),
+        ("opModHVRTMustTrip", "update_op_mod_hvrt_must_trip"),
+        ("opModLVRTMomentaryCessation", "update_op_mod_lvrt_momentary_cessation"),
+        ("opModLFRTMayTrip", "update_op_mod_lfrt_may_trip"),
+        ("opModHFRTMustTrip", "update_op_mod_hfrt_must_trip"),
     ):
         assert element in convert.CORE_METHOD
         assert vars(SunSpecConnector)[method] is not getattr(BaseConnector, method)

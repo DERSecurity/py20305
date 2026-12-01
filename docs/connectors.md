@@ -62,8 +62,9 @@ What it reports:
   with `rtgMaxA` from the current rating. The device's `CtrlModes` bits are
   reported as the DERControlType bitmap of the controls the connector applies
   for each function (fixed power factor is both `opModFixedPFAbsorbW` and
-  `opModFixedPFInjectW`, frequency-watt is `opModFreqDroop`); functions with no
-  such control, such as the trip functions and scheduling, set no bit. The
+  `opModFixedPFInjectW`, frequency-watt is `opModFreqDroop`, and each trip
+  function is its ride-through curves); functions with no such control,
+  dynamic reactive current and scheduling, set no bit. The
   operating categories are reported as IEEE 2030.5 numbers them, from 1 with 0
   meaning not specified (`rtgNormalCategory` 1 is Category A, `rtgAbnormalCategory`
   1 is Category I), so SunSpec category A is 1, not 0.
@@ -83,8 +84,10 @@ What it reports:
 What it applies: the volt-var, volt-watt and watt-var curves, `opModMaxLimW`
 and its inject and absorb forms, `opModFixedW`, `opModTargetW`,
 `opModFixedVar`, the two fixed power factors, `opModFreqDroop`, the CSIP-AUS
-generation and load limits, and `opModConnect` / `opModEnergize` through the
-model 703 enter-service permit. Any other element is unsupported by design.
+generation and load limits, `opModConnect` / `opModEnergize` through the
+model 703 enter-service permit, and the voltage and frequency ride-through
+curves (the must-trip, may-trip and momentary-cessation curves, models 707 to
+710). Any other element is unsupported by design.
 
 A control the device cannot take is declined, so the server is told the control
 is not supported (IEEE 2030.5 Table 31 status 251) and no register or enable
@@ -93,8 +96,10 @@ implement, a curve whose `yRefType` has no SunSpec reference, an
 `opModFixedVar` `refType` with no SunSpec reactive-power mode, an
 `opModTargetW` or `opModMaxLimWInject` on a device with no percent base
 (neither `WMax` nor `WMaxRtg`), an `opModMaxLimWAbsorb` on a device with no
-charge-rate limit, and an `opModFreqDroop` `pMin` on a device without the
-`PMin` point or a rating.
+charge-rate limit, an `opModFreqDroop` `pMin` on a device without the
+`PMin` point or a rating, and a ride-through curve on a device without its trip
+model, without a writable curve set to stage it in, or without that curve (a
+device may implement the must-trip curve and not the may-trip one).
 
 An `opModFixedVar` setpoint is a percent of the base its `refType` names:
 `%setMaxW` is written with model 704 `VarSetMod` `W_MAX_PCT`, `%setMaxVar` with
@@ -114,6 +119,21 @@ voltage of 100% of nominal, which leaves its points unadjusted.
 seconds. An `opModFreqDroop` `pMin`, in watts, is written as a whole percent of
 the device's rated active power (`WMaxRtg`), and a value beyond the rating is
 refused.
+
+The ride-through curves are written to SunSpec models 707 (low voltage), 708
+(high voltage), 709 (low frequency) and 710 (high frequency). A curve point's
+duration in seconds is the SunSpec `Tms`, and its level is the SunSpec `V`, in
+percent of nominal voltage, or `Hz` (IEEE 2030.5-2023 10.10.4.3.2). A model
+holds its must-trip, may-trip and momentary-cessation curves in one curve set,
+so the curves of one model are written and adopted together, and a curve no
+control sets keeps the device's own points. The function is enabled after the
+set is adopted. The connector records the device's own curves and enable state
+before it first writes a model, writes a withdrawn curve back from them, and
+writes all of them back, with the enable state, once no control sets any curve
+of that model. A point that does not fit its register, or a curve with more
+points than the device holds, is refused before anything is written. IEEE
+2030.5 has no momentary-cessation control for frequency, so the frequency
+models' momentary-cessation curve is left as the device has it.
 
 `opModMaxLimWInject` is written to the device's discharge rate limit and
 mirrored onto its maximum active power (`WMax`), which some devices honor
