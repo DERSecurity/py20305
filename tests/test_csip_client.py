@@ -790,6 +790,119 @@ async def test_derp_poll_ends_the_control_on_a_device_withdrawn_from_a_program(
     )
 
 
+def _end_device(href: str) -> EndDeviceState:
+    """Return an EndDevice state with no FSAs, aggregation or links."""
+    return EndDeviceState(device=MagicMock(aggregation=None), href=href, lfdi=b"")
+
+
+def _stub_event_processor(client: CsipClient) -> None:
+    """Replace the event processor calls a DERProgram refresh makes with mocks."""
+    processor = client._event_processor
+    processor.cancel_program = MagicMock()  # type: ignore[method-assign]
+    processor.release_cancelled_program = AsyncMock()  # type: ignore[method-assign]
+    processor.release_withdrawn_devices = AsyncMock()  # type: ignore[method-assign]
+    processor.process_controls = AsyncMock()  # type: ignore[method-assign]
+
+
+@pytest.mark.asyncio
+async def test_derp_poll_during_rediscovery_waits_and_keeps_the_program_events(
+    client: CsipClient,
+):
+    """A DERProgram poll requested while rediscovery rebuilds the state runs after it.
+
+    Mid-rebuild, the state holds only the EndDevices walked so far. A refresh run
+    then finds a program in no FSA it can see and prunes it, cancelling the
+    events of a program the server still serves. Those events then never get a
+    response.
+    """
+    client._state.end_devices["/edev/2"] = _end_device("/edev/2")
+    client._state.der_programs["/derp/1"] = None  # type: ignore[assignment]
+    _stub_event_processor(client)
+    discover_walking = asyncio.Event()
+    finish_walk = asyncio.Event()
+
+    async def discover(_http: object, state: DiscoveredState, **_kwargs: object) -> None:
+        # The aggregator's own EndDevice is walked first. A refresh already in
+        # flight has put the program back before the device that holds it.
+        state.end_devices["/edev/1"] = _end_device("/edev/1")
+        state.der_programs["/derp/1"] = None  # type: ignore[assignment]
+        discover_walking.set()
+        await finish_walk.wait()
+        state.end_devices["/edev/2"] = _end_device("/edev/2")
+
+    async def refresh(
+        _http: object, state: DiscoveredState, withdrawn: list | None = None
+    ) -> list[str]:
+        # The program's only FSA is on /edev/2: without it the program is pruned.
+        if "/edev/2" in state.end_devices:
+            return []
+        pruned = list(state.der_programs)
+        state.der_programs.clear()
+        return pruned
+
+    with (
+        patch("py20305.client.csip_client.discover", side_effect=discover),
+        patch("py20305.client.csip_client.refresh_der_programs", side_effect=refresh),
+        patch(
+            "py20305.client.csip_client.refresh_function_set_assignments",
+            new_callable=AsyncMock,
+        ),
+        patch("py20305.client.csip_client.refresh_der_controls", new_callable=AsyncMock),
+    ):
+        rediscovery = asyncio.create_task(client.trigger_rediscovery())
+        await asyncio.wait_for(discover_walking.wait(), 1)
+        poll = asyncio.create_task(client.poll_now())
+        await asyncio.sleep(0.05)
+        assert not poll.done(), "the poll ran on the partly rebuilt state"
+        finish_walk.set()
+        assert await asyncio.wait_for(rediscovery, 1)
+        assert await asyncio.wait_for(poll, 1) == 1
+
+    client._event_processor.cancel_program.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rediscovery_waits_for_a_derp_poll_in_flight_before_clearing_state(
+    client: CsipClient,
+):
+    """Rediscovery does not clear the state under a DERProgram poll that is running."""
+    _stub_event_processor(client)
+    refresh_started = asyncio.Event()
+    finish_refresh = asyncio.Event()
+    order: list[str] = []
+
+    async def slow_refresh(
+        _http: object, _state: DiscoveredState, withdrawn: list | None = None
+    ) -> list[str]:
+        refresh_started.set()
+        await finish_refresh.wait()
+        order.append("poll refreshed programs")
+        return []
+
+    async def discover(*_args: object, **_kwargs: object) -> None:
+        order.append("rediscovery walked the server")
+
+    with (
+        patch("py20305.client.csip_client.discover", side_effect=discover),
+        patch("py20305.client.csip_client.refresh_der_programs", side_effect=slow_refresh),
+        patch(
+            "py20305.client.csip_client.refresh_function_set_assignments",
+            new_callable=AsyncMock,
+        ),
+        patch("py20305.client.csip_client.refresh_der_controls", new_callable=AsyncMock),
+    ):
+        poll = asyncio.create_task(client._do_poll_derp())
+        await asyncio.wait_for(refresh_started.wait(), 1)
+        rediscovery = asyncio.create_task(client.trigger_rediscovery())
+        await asyncio.sleep(0.05)
+        assert order == []
+        finish_refresh.set()
+        await asyncio.wait_for(poll, 1)
+        await asyncio.wait_for(rediscovery, 1)
+
+    assert order[:2] == ["poll refreshed programs", "rediscovery walked the server"]
+
+
 @pytest.mark.asyncio
 async def test_state_property(client: CsipClient):
     assert isinstance(client.state, DiscoveredState)
