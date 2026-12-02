@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import logging
+from py20305._log import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 MIN_POLL_RATE = 10
 #: A server's rate is honored however long it is, but one above this is

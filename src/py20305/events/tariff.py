@@ -13,12 +13,12 @@ overlaps (should not normally occur within one RateComponent) are resolved by
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from collections.abc import Iterable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from py20305._log import get_logger
 from py20305.connectors.base import ScheduleNotification
 from py20305.events.randomization import RandomizationCache
 from py20305.events.response import (
@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from py20305.client.timebase import ServerTimebase
     from py20305.events.dispatch import ControlDispatcher
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # EventStatus.currentStatus values that mean the interval is not in effect:
 # 2 = Cancelled, 3 = Cancelled with randomization, 4 = Superseded.

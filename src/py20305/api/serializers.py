@@ -9,16 +9,16 @@ form, a tariff's intervals with their computed status.
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
+from py20305._log import get_logger
 from py20305.json_form import (
     safe_serialize,
     serialize_mrid,
     unwrap_value,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 def serialize_device_info(
     device_href: str,

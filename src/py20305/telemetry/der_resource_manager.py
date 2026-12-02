@@ -8,13 +8,13 @@ pattern: owns a PollScheduler, accepts client + connector resolver.
 from __future__ import annotations
 
 import inspect
-import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+from py20305._log import get_logger
 from py20305.client.errors import (
     Sep2ConnectionError,
     Sep2ProtocolError,
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from py20305.connectors.base import BaseConnector
     from py20305.connectors.device_telemetry import DeviceTelemetryEmitter
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: When DERCapability and DERSettings are PUT. ``periodic`` PUTs DERCapability
 #: on every capability cycle, so a server that cleared it (a certification

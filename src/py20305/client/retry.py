@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import ssl
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TypeVar
 
+from py20305._log import get_logger
 from py20305.client.errors import (
     Sep2ConnectionError,
     Sep2RateLimitError,
@@ -16,7 +16,7 @@ from py20305.client.errors import (
     Sep2TlsError,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 T = TypeVar("T")
 

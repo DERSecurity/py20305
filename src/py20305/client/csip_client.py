@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import math
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
+from py20305._log import get_logger
 from py20305.audit import AuditEmitter
 from py20305.client.discovery import (
     _extract_href,
@@ -66,7 +66,7 @@ if TYPE_CHECKING:
     from py20305.history import History
     from py20305.models.sep.sep import Notification
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Maps subscription resource_type to the poll scheduler key it covers, so an
 # active subscription suppresses the corresponding poll (the server pushes

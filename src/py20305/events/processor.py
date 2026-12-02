@@ -11,7 +11,6 @@ import asyncio
 import contextlib
 import hashlib
 import json
-import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Iterator, Sequence
 from dataclasses import fields, is_dataclass, replace
@@ -21,6 +20,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from py20305._log import get_logger
 from py20305.audit import AuditEmitter
 from py20305.client.discovery import read_der_control_mrids
 from py20305.client.http import Sep2Client
@@ -58,7 +58,7 @@ from py20305.models.sep.sep import (
     RespondableSubscribableIdentifiedObject,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: CSIP-AUS Dynamic-Operating-Envelope limit fields. They ride in
 #: ``DERControlBase.other_element``, not as first-class base attributes; see

@@ -8,7 +8,6 @@ Supports automatic renewal of subscriptions before server-side expiry.
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 import string
 import time
@@ -19,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, get_args
 from urllib.parse import urlsplit
 
+from py20305._log import get_logger
 from py20305.client.errors import Sep2ProtocolError
 from py20305.models.sep.sep import Subscription
 
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from py20305.client.http import Sep2Client
     from py20305.subscription.store import SubscriptionStore
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # HTTP statuses on a subscription renewal that signal "the server has
 # forgotten this subscription" (typically because the server restarted

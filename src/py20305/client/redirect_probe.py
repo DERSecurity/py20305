@@ -6,15 +6,16 @@ from both the management API and external bridges (e.g., an embedding applicatio
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
+from py20305._log import get_logger
+
 if TYPE_CHECKING:
     from py20305.client.http import Sep2Client
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 async def run_redirect_probe(host: str, http_client: Sep2Client, port: int = 80) -> dict[str, Any]:

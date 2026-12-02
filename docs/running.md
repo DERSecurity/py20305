@@ -634,5 +634,13 @@ logging:
 
 `--log-level DEBUG` overrides the configured level for one run. It does not change where the logs go.
 
-Only the runner configures logging. The library itself just calls `getLogger`,
-so embedding it never takes handler policy away from your application.
+Only the runner configures logging. The library itself only creates its own
+`py20305.*` loggers, so embedding it never takes handler policy away from your
+application.
+
+Every record from those loggers is one line. CR and LF in the message are
+written as `\r` and `\n`, so a value from a server or a device, such as an href
+or a response body, cannot start a new line and pass for a separate entry. A
+traceback or stack is appended to the message on the same line, escaped the same
+way, and the record's `exc_info` and `stack_info` are left empty. Loggers of
+other libraries, such as aiohttp's, are not changed.

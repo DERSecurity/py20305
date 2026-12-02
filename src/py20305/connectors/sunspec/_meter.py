@@ -24,10 +24,11 @@ SunSpec core.
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from py20305._log import get_logger
+
+logger = get_logger(__name__)
 
 #: SunSpec meter model IDs, in the order a device's models are searched: the
 #: integer models with scale factors, then the float models, then the secure

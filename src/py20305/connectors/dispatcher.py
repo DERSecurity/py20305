@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from py20305._log import get_logger
 from py20305.commands import (
     AllowAllCommands,
     CommandGate,
@@ -48,7 +48,7 @@ from py20305.models.sep.sep import (
 if TYPE_CHECKING:
     from py20305.history.writes import WriteHistory
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 #: The connector inherits ``BaseConnector``'s no-op for this mode, so it has no

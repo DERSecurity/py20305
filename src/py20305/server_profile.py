@@ -18,7 +18,6 @@ sends an element of the other edition only when the profile enables it.
 
 from __future__ import annotations
 
-import logging
 import re
 import warnings
 from collections.abc import Iterable
@@ -30,9 +29,10 @@ from lxml import etree
 from pydantic import BaseModel
 from xsdata_pydantic.bindings import XmlContext
 
+from py20305._log import get_logger
 from py20305.schema_editions import Item, borrowed_items, new_item, root_attributes
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class Edition(IntEnum):

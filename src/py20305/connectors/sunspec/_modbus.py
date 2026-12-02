@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import math
 import re
 import time
 from collections.abc import Callable
 from typing import Any, Literal, NoReturn
 
+from py20305._log import get_logger
 from py20305.connectors.control_errors import ModeNotSupportedError
 from py20305.connectors.errors import (
     ConnectorConnectionError,
@@ -39,7 +39,7 @@ ConnectorPayload = dict[str, Any] | None
 #: an out-of-process connector leaves it unset and relies on logging.
 ReportCallback = Callable[..., None]
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: Device roles this connector reads. ``der`` reads the 7xx DER models; the
 #: meter roles read a SunSpec meter model.

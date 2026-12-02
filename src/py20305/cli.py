@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from py20305._log import get_logger
 from py20305.client import CsipClient, TlsConfig
 from py20305.client.dnssd import (
     DiscoveredServer,
@@ -53,7 +54,7 @@ if TYPE_CHECKING:
     from py20305.config import LoggingConfig
     from py20305.telemetry.coordinator import TelemetryCoordinator
 
-logger = logging.getLogger("py20305.cli")
+logger = get_logger("py20305.cli")
 
 
 @dataclass
@@ -89,8 +90,8 @@ EXIT_CONNECT_FAILED = 3
 def setup_logging(config: LoggingConfig) -> None:
     """Configure logging for the runner.
 
-    Called only from here, never from library code, which uses ``getLogger``
-    and leaves handler policy to whoever is embedding it. A library that
+    Called only from here, never from library code, which only creates its own
+    loggers and leaves handler policy to whoever is embedding it. A library that
     configures the root logger takes that decision away from its host.
     """
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]

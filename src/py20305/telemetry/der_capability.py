@@ -6,9 +6,9 @@ suitable for serialization via ``to_xml()`` and PUT to the server.
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
+from py20305._log import get_logger
 from py20305.models.csipaus.csipaus_ext import DoeModesSupported
 from py20305.models.sep.sep import (
     Dercapability,
@@ -29,7 +29,7 @@ from py20305.telemetry.scale_factor import (
     to_watt_hour,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _MAX_CONTROL_TYPE = 2**32
 
