@@ -164,9 +164,13 @@ models' momentary-cessation curve is left as the device has it.
 `opModTargetVar` is written to model 704 `VarSet` in the `VARS` mode of
 `VarSetMod`, with reactive power priority, and then enabled; its sign is IEEE
 2030.5's, positive when the DER delivers vars. Model 704 has one active power
-setpoint and one reactive power setpoint, so withdrawing any of `opModFixedW`,
-`opModTargetW` and `opModDeltaW` lowers `WSetEna`, and withdrawing any of
-`opModFixedVar`, `opModTargetVar` and `opModDeltaVar` lowers `VarSetEna`.
+setpoint, shared by `opModFixedW`, `opModTargetW` and `opModDeltaW`, and one
+reactive power setpoint, shared by `opModFixedVar`, `opModTargetVar` and
+`opModDeltaVar`. A setpoint is written before its enable is raised. When one of
+these controls is withdrawn while another still holds the setpoint, as when an
+event ends over a default control, the remaining control's setpoint is written
+again and the enable stays raised; the enable is lowered when the last one is
+withdrawn.
 
 `opModDeltaW` and `opModDeltaVar` change power "relative to the current active
 (reactive) power input or output at the time the DERControl begins" (IEEE
@@ -177,12 +181,15 @@ starting reading, so the delta is not added twice; a different delta starts
 from a new reading. A `bidirectional` of 2 (SHALL NOT) stops the setpoint at
 zero rather than let it switch the DER between absorbing and delivering. The
 starting reading is held in memory, so a restart during the control takes a new
-one at the next apply.
+one at the next apply. The connector is not told which event a control belongs
+to, so an event that supersedes another with the same delta, without the first
+being withdrawn, keeps the first event's starting reading.
 
-`opModMaxLimPctWAbsorb` is a percent of `setMaxChargeRateW`. The connector takes
-the percent of `WChaRteMaxRtg`, the value it writes to `WChaRteMax` when no
-charge limit is in force, and records the result with `opModMaxLimWAbsorb` and
-CSIP-AUS `opModLoadLimW` on `WChaRteMax`, where the lowest applies.
+`opModMaxLimPctWAbsorb` is a percent of `setMaxChargeRateW`, which is
+`WChaRteMax`. The connector takes the percent of the `WChaRteMax` the device had
+before the first charge limit in force, held to `WChaRteMaxRtg`, and records the
+result with `opModMaxLimWAbsorb` and CSIP-AUS `opModLoadLimW` on `WChaRteMax`,
+where the lowest applies.
 
 The reactive and apparent power limits lower a model 702 setting while they are
 in force: `opModMaxLimVarInject` and `opModMaxLimPctVarInject` lower `VarMaxInj`,
@@ -192,7 +199,8 @@ in force: `opModMaxLimVarInject` and `opModMaxLimPctVarInject` lower `VarMaxInj`
 `setMaxChargeRateVA`). A percent var limit takes its base from its `refType`:
 `%setMaxW` is `WMax`, `%setMaxVar` is `VarMaxInj` and `%setMaxVA` is `VAMax`;
 `%statVarAvail` changes with the DER's output, so a percent of it is declined. A
-percent base is the device's own setting, held to its rating. Two limits on one
+percent base is the device's own setting, held to its rating; a setting of zero
+is kept as zero. Two limits on one
 setting hold the lower, and no limit raises the setting above the device's own
 value. The device's own value is recorded before the first write and written
 back when the last limit on the setting clears. That record is held in memory:

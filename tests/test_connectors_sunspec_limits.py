@@ -103,6 +103,7 @@ def _model_704(**overrides: Any) -> _Model:
         "VarSetMod": 0,
         "VarSet": 0,
         "VarSetPri": 0,
+        "VarSetPct": 0,
         "VarSet_SF": 0,
         "WSetEna": 0,
         "WSetMod": 0,
@@ -192,6 +193,67 @@ async def test_target_var_is_not_supported_on_a_device_without_var_set() -> None
     assert response_code_for_dispatch_error(raised.value) == ResponseCode.NOT_SUPPORTED
     assert m704.writes == []
     assert m704.VarSetEna.value == 0
+
+
+async def test_withdrawing_target_var_over_a_fixed_var_default_writes_the_default_again() -> None:
+    # The processor applies the default control first, then withdraws the
+    # ended event's mode; both use the one model 704 reactive power setpoint.
+    m704 = _model_704()
+    connector = _Connector(_core({704: m704}))
+    await connector.apply("opModTargetVar", True, {"value": 1500, "multiplier": 0})
+    await connector.apply("opModFixedVar", True, {"refType": 2, "value": 2500})
+
+    await connector.apply("opModTargetVar", False)
+
+    assert m704.VarSetEna.value == 1
+    assert (m704.VarSetMod.value, m704.VarSetPct.value) == (1, 25)
+
+
+async def test_withdrawing_the_last_control_on_the_reactive_setpoint_lowers_its_enable() -> None:
+    m704 = _model_704()
+    connector = _Connector(_core({704: m704}))
+    await connector.apply("opModFixedVar", True, {"refType": 2, "value": 2500})
+    await connector.apply("opModTargetVar", True, {"value": 1500, "multiplier": 0})
+
+    await connector.apply("opModTargetVar", False)
+    assert (m704.VarSetEna.value, m704.VarSetPct.value) == (1, 25)
+    await connector.apply("opModFixedVar", False)
+
+    assert m704.VarSetEna.value == 0
+
+
+async def test_withdrawing_delta_w_over_a_fixed_w_default_writes_the_default_again() -> None:
+    m701 = _Model(W=2000, Var=0)
+    m704 = _model_704()
+    connector = _Connector(_core({701: m701, 702: _model_702(), 704: m704}))
+    await connector.apply("opModDeltaW", True, {"value": 500, "multiplier": 0})
+    await connector.apply("opModFixedW", True, 4000)  # 40.00% of setMaxW
+
+    await connector.apply("opModDeltaW", False)
+
+    assert m704.WSetEna.value == 1
+    assert (m704.WSetMod.value, m704.WSetPct.value) == (0, 40)
+
+
+async def test_target_w_writes_the_setpoint_before_raising_the_enable() -> None:
+    m704 = _model_704()
+    core = _core({702: _model_702(), 704: m704})
+
+    await _apply(core, "opModTargetW", True, {"value": 3000, "multiplier": 0})
+
+    assert [(w["WSetMod"], w["WSet"], w["WSetEna"]) for w in m704.writes] == [(1, 3000, 0)]
+    assert m704.WSetEna.value == 1
+
+
+async def test_target_w_that_does_not_fit_the_register_is_refused_before_any_write() -> None:
+    m704 = _model_704(WSet_SF=-3)
+    core = _core({702: _model_702(), 704: m704})
+
+    with pytest.raises(ConnectorValueError):
+        await _apply(core, "opModTargetW", True, {"value": 30000, "multiplier": 3})
+
+    assert m704.writes == []
+    assert m704.WSetEna.value == 0
 
 
 async def test_target_var_that_does_not_fit_the_register_is_refused_before_any_write() -> None:
@@ -320,6 +382,28 @@ async def test_percent_and_watts_absorb_limits_hold_the_lower_and_clear_to_the_r
 
     await _apply(core, "opModMaxLimPctWAbsorb", False)
     assert m702.WChaRteMax.value == 5000
+
+
+async def test_percent_absorb_limit_is_a_percent_of_the_devices_own_charge_setting() -> None:
+    # setMaxChargeRateW is WChaRteMax; a device set below its rating keeps that
+    # setting as the base, so the limit never loosens it.
+    m702 = _model_702(WChaRteMax=2000)
+    core = _core({702: m702})
+
+    await _apply(core, "opModMaxLimPctWAbsorb", True, 5000)
+
+    assert m702.WChaRteMax.value == 1000
+
+
+async def test_percent_absorb_base_stays_the_setting_from_before_the_first_limit() -> None:
+    m702 = _model_702(WChaRteMax=4000)
+    core = _core({702: m702})
+    await _apply(core, "opModMaxLimWAbsorb", True, {"value": 1000, "multiplier": 0})
+
+    await _apply(core, "opModMaxLimPctWAbsorb", True, 5000)
+    await _apply(core, "opModMaxLimWAbsorb", False)
+
+    assert m702.WChaRteMax.value == 2000  # 50% of 4000, not of the 1000 in force
 
 
 async def test_percent_absorb_limit_is_not_supported_without_a_charge_rate_rating() -> None:
@@ -459,6 +543,26 @@ async def test_a_setting_above_its_rating_is_held_to_the_rating() -> None:
 
     await _apply(core, "opModMaxLimPctVAAbsorb", False)
     assert m702.VAChaRteMax.value == 150
+
+
+async def test_a_zero_setting_is_kept_as_the_devices_own_value() -> None:
+    m702 = _model_702(VarMaxInj=0)
+    core = _core({702: m702})
+
+    await _apply(core, "opModMaxLimVarInject", True, {"value": 1000, "multiplier": 0})
+    assert m702.VarMaxInj.value == 0
+
+    await _apply(core, "opModMaxLimVarInject", False)
+    assert m702.VarMaxInj.value == 0
+
+
+async def test_a_percent_of_a_zero_base_is_zero() -> None:
+    m702 = _model_702(VarMaxInj=0)
+    core = _core({702: m702})
+
+    await _apply(core, "opModMaxLimPctVarAbsorb", True, {"refType": 2, "value": 5000})
+
+    assert m702.VarMaxAbs.value == 0
 
 
 async def test_clearing_a_limit_this_connector_never_wrote_changes_nothing() -> None:

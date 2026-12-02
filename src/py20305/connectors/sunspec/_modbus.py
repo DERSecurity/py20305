@@ -324,14 +324,17 @@ def _rate_setting_is_supported(model_702: Any, slot: str, point: Any) -> bool:
 
 
 def _require_register_fit(
-    value: float, scale: int, low: int, high: int, label: str, point: str
+    value: float, scale: object, low: int, high: int, label: str, point: str
 ) -> None:
     """Raise unless ``value`` encodes into a register bounded by ``low`` and ``high``.
 
     The raw value is ``value / 10**scale``. An out-of-range one would fail inside
     pysunspec2's encoder partway through a write, so it is refused first, typed,
-    and the control is reported as rejected rather than as not supported.
+    and the control is reported as rejected rather than as not supported. A scale
+    factor that is not an integer (unimplemented) counts as 0.
     """
+    if isinstance(scale, bool) or not isinstance(scale, int):
+        scale = 0
     raw = round(value / (10**scale))
     if not low <= raw <= high:
         raise ConnectorValueError(
@@ -687,6 +690,14 @@ class SunSpecModbusConnector:
         # control. Kept while the control stays in force with the same delta,
         # so a repeated apply does not add the delta again.
         self._delta_baseline: dict[str, tuple[float, float]] = {}
+        # The controls holding each model 704 setpoint, "w" (WSet) and "var"
+        # (VarSet), with the write that puts each one back, in the order they
+        # were applied. Withdrawing one writes the latest remaining one again
+        # rather than lowering the enable under it.
+        self._setpoint_owners: dict[str, dict[str, Callable[[], None]]] = {"w": {}, "var": {}}
+        # The device's own WChaRteMax before the first charge-direction limit,
+        # held while any is in force; the base of opModMaxLimPctWAbsorb.
+        self._charge_baseline: float | None = None
         # The device's own WMax, captured on the first mirror write of an inject
         # event and written back when the control clears. None means nothing is
         # mirrored, so there is nothing to restore.
@@ -1866,6 +1877,7 @@ class SunSpecModbusConnector:
         leaves the earlier value on the device, so the earlier record stands.
         """
         previous = self._charge_limits[slot]
+        none_before = all(w is None for w in self._charge_limits.values())
         self._charge_limits[slot] = watts
         active = [w for w in self._charge_limits.values() if w is not None]
         try:
@@ -1873,6 +1885,10 @@ class SunSpecModbusConnector:
                 model_702 = self._get_model(702)
             if not _rate_setting_is_supported(model_702, "abs", model_702.WChaRteMax):
                 return
+            if none_before and active and self._charge_baseline is None:
+                self._charge_baseline = _finite(model_702.WChaRteMax.cvalue)
+            if not active:
+                self._charge_baseline = None
             rating = model_702.WChaRteMaxRtg.cvalue
             target = min(min(active), rating) if active else rating
             # Unreachable while the rating is a uint16 at W_SF, as the support
@@ -2282,6 +2298,8 @@ class SunSpecModbusConnector:
         model = self._get_model(704)
 
         if not params.get("const_q_mode_enable"):
+            if self._withdraw_setpoint("var", "opModFixedVar"):
+                return
             self._update_enable(model.VarSetEna, 0, "Constant Reactive Power")
             return
 
@@ -2331,9 +2349,12 @@ class SunSpecModbusConnector:
         model.VarSetMod.value = var_set_mod
         model.VarSetPri.value = 1  # Reactive power priority
         model.write()
+        self._hold_setpoint("var", "opModFixedVar", self._update_const_q_sync, params)
 
     def _update_fixed_w_sync(self, params: dict[str, Any]) -> None:
         model = self._get_model(704)
+        if params.get("WSetEna") != 1 and self._withdraw_setpoint("w", "opModFixedW"):
+            return
         if params.get("WSetEna") == 1:
             missing = _unimplemented_points(model, ("WSetMod", "WSetPct"))
             if missing:
@@ -2360,6 +2381,7 @@ class SunSpecModbusConnector:
         # ``* 100`` drove a 50% setpoint to 5000% on the wire.
         model.WSetPct.cvalue = params.get("WSet", 0)
         model.write()
+        self._hold_setpoint("w", "opModFixedW", self._update_fixed_w_sync, params)
 
     def _update_target_w_sync(
         self, params: dict[str, Any], control: str = "opModTargetW"
@@ -2443,24 +2465,32 @@ class SunSpecModbusConnector:
                     f"({', '.join(missing)} unimplemented, model 704)",
                 )
 
-        self._update_enable(model.WSetEna, enable, "Target Active Power")
-
         if enable != 1:
+            if self._withdraw_setpoint("w", control):
+                return
+            self._update_enable(model.WSetEna, enable, "Target Active Power")
             return
 
+        # The setpoint is written before the enable is raised, so the device
+        # never runs the previous setpoint under a fresh enable, and a refused
+        # write leaves the function as it was.
         if route == "watts":
             # WSetMod is the same enum16 as in fixed_w above. WATTS selects
             # the absolute-value branch (WSet); writing to WSetPct in this
             # mode would have no effect on the inverter setpoint.
+            assert watts is not None  # settled by the malformed-payload branch
+            _require_register_fit(
+                watts, model.WSet_SF.value, _I32_MIN, _I32_MAX, control, "WSet"
+            )
             model.WSetMod.value = 1
             model.WSet.cvalue = watts
-            model.write()
-            return
-
-        assert pct is not None  # settled before the enable, above
-        model.WSetMod.value = 0  # W_MAX_PCT
-        model.WSetPct.cvalue = pct
+        else:
+            assert pct is not None  # settled above
+            model.WSetMod.value = 0  # W_MAX_PCT
+            model.WSetPct.cvalue = pct
         model.write()
+        self._update_enable(model.WSetEna, 1, "Target Active Power")
+        self._hold_setpoint("w", control, lambda: self._update_target_w_sync(params, control))
 
     def _update_target_var_sync(
         self, params: dict[str, Any], control: str = "opModTargetVar"
@@ -2478,6 +2508,8 @@ class SunSpecModbusConnector:
         """
         model = self._get_model(704)
         if params.get("mode_enable") != 1:
+            if self._withdraw_setpoint("var", control):
+                return
             if model.VarSetEna.value is not None:
                 self._update_enable(model.VarSetEna, 0, "Set Reactive Power")
             return
@@ -2496,6 +2528,41 @@ class SunSpecModbusConnector:
             model.VarSetPri.value = 1  # Reactive power priority
         model.write()
         self._update_enable(model.VarSetEna, 1, "Set Reactive Power")
+        self._hold_setpoint("var", control, lambda: self._update_target_var_sync(params, control))
+
+    def _hold_setpoint(
+        self, kind: str, control: str, write: Callable[..., None], params: Any = None
+    ) -> None:
+        """Record that ``control`` holds the model 704 setpoint ``kind`` ("w" or "var").
+
+        ``write`` puts the control's setpoint back: called with ``params`` when
+        given, else with no arguments. The latest applied control is last.
+        """
+        owners = self._setpoint_owners[kind]
+        owners.pop(control, None)
+        if params is None:
+            owners[control] = write
+        else:
+            held = dict(params)
+            owners[control] = lambda: write(held)
+
+    def _withdraw_setpoint(self, kind: str, control: str) -> bool:
+        """Withdraw ``control`` from a model 704 setpoint; return True if another holds it.
+
+        Model 704 has one active and one reactive power setpoint, each shared by
+        three controls (opModFixedW, opModTargetW and opModDeltaW; opModFixedVar,
+        opModTargetVar and opModDeltaVar). When another control still holds the
+        setpoint, as when an event ends over a default control the processor has
+        just applied, that control's setpoint is written again and the enable is
+        left raised. The caller lowers the enable only when this returns False.
+        """
+        owners = self._setpoint_owners[kind]
+        owners.pop(control, None)
+        if not owners:
+            return False
+        write = next(reversed(owners.values()))
+        write()
+        return True
 
     def _update_delta_sync(self, params: dict[str, Any], kind: str) -> None:
         """Apply opModDeltaW (``kind`` "w") or opModDeltaVar (``kind`` "var").
@@ -2509,6 +2576,9 @@ class SunSpecModbusConnector:
         The starting reading is kept while the control stays in force with the
         same delta, so applying it again does not add the delta a second time;
         a different delta is a new control and starts from a new reading. The
+        connector is not told which event a control belongs to, so an event that
+        supersedes another with the same delta, without the first being
+        withdrawn, keeps the first one's starting reading. The
         ``bidirectional`` attribute (DeltaBidirectionalType) 2, SHALL NOT, keeps
         the setpoint from crossing zero: a delta that would switch the DER from
         absorbing to delivering, or back, stops at zero. 0 (MAY) and 1 (SHALL)
@@ -2549,10 +2619,9 @@ class SunSpecModbusConnector:
 
         Converted to watts and recorded as a charge-direction limit on model 702
         ``WChaRteMax``, beside opModMaxLimWAbsorb and CSIP-AUS opModLoadLimW; the
-        lowest applies (see ``_set_charge_limit``). The percent is of
-        ``WChaRteMaxRtg``: this connector writes the rating to ``WChaRteMax`` as
-        the setting with no charge limit in force, so the rating is the
-        device's setMaxChargeRateW whenever no limit lowers it.
+        lowest applies (see ``_set_charge_limit``). setMaxChargeRateW is the
+        device's ``WChaRteMax``, so the percent is of the value it had before the
+        first charge limit in force, held to ``WChaRteMaxRtg``.
         """
         control = "opModMaxLimPctWAbsorb"
         if params.get("mode_enable") != 1:
@@ -2567,8 +2636,12 @@ class SunSpecModbusConnector:
                 "this device declares no charge-rate limiting: model 702 WChaRteMax "
                 "is unimplemented or its WChaRteMaxRtg rating is zero",
             )
-        watts = pct / 100 * model_702.WChaRteMaxRtg.cvalue
-        self._set_charge_limit("abs_pct", watts, model_702)
+        rating = model_702.WChaRteMaxRtg.cvalue
+        own = self._charge_baseline
+        if own is None:
+            own = _finite(model_702.WChaRteMax.cvalue)
+        base = min(own, rating) if own is not None else rating
+        self._set_charge_limit("abs_pct", pct / 100 * base, model_702)
 
     def _update_setting_limit_sync(self, params: dict[str, Any]) -> None:
         """Apply one of the IEEE 2030.5-2023 reactive or apparent power limits.
@@ -2632,7 +2705,7 @@ class SunSpecModbusConnector:
                 )
             base_point = var_base
         base = self._own_setting(model_702, base_point)
-        if not base:
+        if base is None:
             self._control_unsupported(
                 control,
                 f"model 702 gives no {base_point} setting or rating to take the percent of",
@@ -2654,7 +2727,9 @@ class SunSpecModbusConnector:
         elif point in self._setting_baseline:
             own = self._setting_baseline[point]
         else:
-            own = _positive(getattr(model_702, point))
+            # Zero is a setting the installation can choose, so it is kept.
+            setting = getattr(model_702, point)
+            own = _finite(setting.cvalue) if setting.value is not None else None
         if own is None:
             return rating
         return min(own, rating) if rating is not None else own
