@@ -476,10 +476,13 @@ def _register_value(value: object, scale: int, bound: int, label: str, quantity:
     """Return ``value``, or raise if it is negative or its register value exceeds ``bound``.
 
     The sign is checked on the value itself: a negative value smaller than the
-    register's resolution would otherwise round to 0 and pass.
+    register's resolution would otherwise round to 0 and pass. The register
+    value is computed as pysunspec2 encodes a ``cvalue``: rounded to the scale
+    factor's decimal places, then scaled and rounded again, so the check sees
+    the value that would be written.
     """
     number = _as_number(value, label, quantity)
-    raw = round(number / (10**scale))
+    raw = round(round(number, abs(scale)) / math.pow(10, scale))
     if number < 0 or raw > bound:
         raise ConnectorValueError(
             f"{label} {quantity} {number:g} does not fit the register "

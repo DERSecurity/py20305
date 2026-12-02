@@ -131,7 +131,10 @@ control sets keeps the device's own points. The function is enabled after the
 set is adopted. The connector records the device's own curves and enable state
 before it first writes a model, writes a withdrawn curve back from them, and
 writes all of them back, with the enable state, once no control sets any curve
-of that model. A point that does not fit its register, or a curve with more
+of that model. That record is held in memory only: if the client restarts while
+a ride-through control is in force, it records the curves in force at its next
+write as the device's own, so the device's original curves have to be put back
+on the device directly. A point that does not fit its register, or a curve with more
 points than the device holds, is refused before anything is written (status
 253); a level or duration that would encode to SunSpec's "not implemented" value
 counts as not fitting. IEEE

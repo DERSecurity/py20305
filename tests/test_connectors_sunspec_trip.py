@@ -425,6 +425,20 @@ async def test_a_point_that_encodes_to_the_not_implemented_value_is_refused(
     assert hv_model.Crv[1].writes == 0
 
 
+async def test_a_level_the_encoder_rounds_to_the_not_implemented_value_is_refused(
+    hv_model,
+) -> None:
+    """655.345 at V_SF -2 scales to 65534.5, which pysunspec2 writes as 65535."""
+    hv_model.V_SF.value = -2
+    core = _core({708: hv_model})
+    curve = _curve([(16, 655345)], multiplier=-3)
+
+    with pytest.raises(ConnectorValueError, match="level"):
+        await _apply(core, convert.Controls(), "opModHVRTMustTrip", curve)
+
+    assert hv_model.Crv[1].writes == 0
+
+
 async def test_a_negative_value_smaller_than_the_register_resolution_is_refused(
     hv_model,
 ) -> None:
