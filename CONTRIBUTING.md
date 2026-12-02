@@ -47,7 +47,7 @@ Then:
 
 ```bash
 pytest tests -q
-ruff check src tests examples scripts
+ruff check src tests examples scripts fuzz
 mypy src/py20305
 python scripts/build_changelog.py --check
 mkdocs serve

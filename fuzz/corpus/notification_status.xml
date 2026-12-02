@@ -1,0 +1,1 @@
+<Notification xmlns="urn:ieee:std:2030.5:ns" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><subscribedResource>/edev/1/fsa</subscribedResource><status>0</status><subscriptionURI>https://server.example.com:8443/edev/1/sub/1</subscriptionURI></Notification>

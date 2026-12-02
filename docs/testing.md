@@ -16,6 +16,9 @@ That last clause is the limit of what they can prove. A misreading of the
 standard that is consistent between the client and its own test doubles passes
 every one of them.
 
+CI runs the suite with line and branch coverage (`--cov-branch`). The Linux
+Python 3.12 job uploads `coverage.xml` with the run.
+
 ## End-to-end tests
 
 ```bash
@@ -82,3 +85,54 @@ containers run several. The container's `sh` fails on the trailing carriage
 return with a message that says nothing about line endings. The script clones
 with `core.autocrlf=false` and normalizes anything that slips through, so this
 should not surface — but that is what it is guarding against.
+
+## Fuzzing
+
+The parsers that read bytes from outside the client are fuzzed with
+[Atheris](https://github.com/google/atheris), a coverage-guided fuzzer for
+Python. The targets are in `fuzz/`:
+
+| Target | What it reads |
+|---|---|
+| `fuzz_xml_models.py` | A server's response body, parsed into one of the IEEE 2030.5 resources the client reads (DeviceCapability, DERControlList, Notification and others) |
+| `fuzz_notification.py` | A notification body posted to the listener, parsed and checked as the listener does |
+| `fuzz_schema_validation.py` | A received body run through schema validation, the `schemaVer` check on a DeviceCapability, and the IEEE 2030.5-2023 item check for a 2018 server |
+| `fuzz_dnssd.py` | DNS-SD replies to a discovery query, and queries sent to the advertiser |
+
+Each target accepts the exceptions its entry point documents for malformed
+input and nothing else. Any other exception, a hang or runaway memory use is a
+failure. The seed inputs are the XML files in `fuzz/corpus/` and DNS-SD packets
+that `fuzz/make_seeds.py` builds.
+
+[ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) runs every target
+in the `Fuzz` workflow on each push to `main` that changes the package, the
+targets or their build, and on demand. The targets share the fuzzing time the
+workflow sets in `fuzz-seconds`. The corpus a run grows is kept as a workflow
+artifact and seeds the next run. A failing input fails the run and is uploaded
+as an artifact. The workflow does not run on pull requests.
+
+### Running a target locally
+
+Atheris runs on Linux and macOS, not on Windows, so run the targets in a Linux
+container. From the repository root:
+
+```bash
+docker run --rm -it -v "$PWD:/src:ro" python:3.12-slim bash
+```
+
+From Git Bash on Windows, prefix the command with `MSYS_NO_PATHCONV=1` so the
+container paths are not rewritten. Then, inside the container:
+
+```bash
+mkdir /work && cd /work
+cp -r /src/pyproject.toml /src/README.md /src/LICENSE /src/NOTICE /src/src /src/fuzz .
+pip install atheris .
+python fuzz/make_seeds.py seeds
+python -m zipfile -e seeds/fuzz_xml_models_seed_corpus.zip corpus
+python fuzz/fuzz_xml_models.py -max_total_time=60 corpus
+```
+
+The arguments are libFuzzer's: `-max_total_time` is in seconds, and the
+directory is the corpus the run reads and adds to. A failure prints the
+traceback and writes the input to `crash-<hash>`. Run the target with that
+file as its only argument to reproduce it.
