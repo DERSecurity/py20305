@@ -30,6 +30,7 @@ and industry consortium members.
 [![Python](https://img.shields.io/pypi/pyversions/py20305)](https://pypi.org/project/py20305/)
 [![License](https://img.shields.io/github/license/DERSecurity/py20305)](https://github.com/DERSecurity/py20305/blob/main/LICENSE)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/DERSecurity/py20305/badge)](https://scorecard.dev/viewer/?uri=github.com/DERSecurity/py20305)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17412/badge)](https://www.bestpractices.dev/projects/17412)
 [![Project Satori](https://img.shields.io/badge/Project-Satori-b7410e)](https://open-satori.org)
 
 An open IEEE 2030.5 client for distributed energy resources, with CSIP-AUS
