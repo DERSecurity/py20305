@@ -153,9 +153,10 @@ def test_ratings_take_their_element_names_and_the_current_rating() -> None:
 
     assert nameplate == {
         "rtgMaxW": {"value": 5, "multiplier": 3},
-        # CtrlModes bits 0 and 1 (MAX_W, FIXED_W): opModMaxLimW is bit 20 and
-        # opModFixedW bit 7 of DERControlType.
-        "modesSupported": (1 << 20) | (1 << 7),
+        # CtrlModes bits 0 and 1 (MAX_W, FIXED_W): opModMaxLimW is bit 20 of
+        # DERControlType, and the model 704 active power setpoint carries
+        # opModFixedW (7), opModTargetW (22) and opModDeltaW (28).
+        "modesSupported": (1 << 20) | (1 << 7) | (1 << 22) | (1 << 28),
         "rtgMaxA": {"value": 140, "multiplier": -1},
     }
 
@@ -189,8 +190,8 @@ def test_settings_take_their_element_names() -> None:
     [
         # SunSpec CtrlModes bit -> DERControlType bit (IEEE 2030.5-2023).
         (1 << 0, {20}),  # MAX_W -> opModMaxLimW
-        (1 << 1, {7}),  # FIXED_W -> opModFixedW
-        (1 << 2, {6}),  # FIXED_VAR -> opModFixedVar
+        (1 << 1, {7, 22, 28}),  # FIXED_W -> opModFixedW, opModTargetW, opModDeltaW
+        (1 << 2, {6, 21, 27}),  # FIXED_VAR -> opModFixedVar, opModTargetVar, opModDeltaVar
         (1 << 3, {4, 5}),  # FIXED_PF -> opModFixedPFAbsorbW, opModFixedPFInjectW
         (1 << 4, {23}),  # VOLT_VAR -> opModVoltVar
         (1 << 5, {8}),  # FREQ_WATT -> opModFreqDroop
@@ -682,22 +683,26 @@ def test_the_core_reports_charge_limit_support_from_model_702(
 
 
 @pytest.mark.parametrize("supported", [True, False])
-def test_the_absorb_limit_bit_follows_the_devices_charge_rate_limit(supported: bool) -> None:
+def test_the_absorb_limit_bits_follow_the_devices_charge_rate_limit(supported: bool) -> None:
     from py20305.connectors.modes import implemented_modes2, modes_supported2
 
     class _Core:
         def charge_limit_supported(self) -> bool:
             return supported
 
+        def setting_limit_supported(self, point: str) -> bool:
+            return True
+
     connector = object.__new__(SunSpecConnector)
     connector._core = _Core()
     implemented = implemented_modes2(connector)
-    assert implemented & (1 << 7), "the connector implements opModMaxLimWAbsorb"
+    absorb = (1 << 7) | (1 << 4)  # opModMaxLimWAbsorb, opModMaxLimPctWAbsorb
+    assert implemented & absorb == absorb, "the connector implements both absorb limits"
 
     bits = modes_supported2(connector)
 
-    assert bool(bits & (1 << 7)) is supported
-    assert bits & ~(1 << 7) == implemented & ~(1 << 7), "the other bits are unchanged"
+    assert bits & absorb == (absorb if supported else 0)
+    assert bits & ~absorb == implemented & ~absorb, "the other bits are unchanged"
 
 
 async def test_status_carries_the_state_of_charge_from_the_last_monitoring_read() -> None:

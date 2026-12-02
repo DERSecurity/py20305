@@ -9,7 +9,8 @@ DERStatus types, and controls arrive as ``update_<element>`` calls.
 
 A DER is read through models 701 to 705 (and 706, 712 and 713 where the
 device has them), and its state of charge through model 713, 802 or 124. Its
-ride-through curves are written to models 707 to 710 where it has them. A
+ride-through curves are written to models 707 to 710 where it has them, and
+its reactive and apparent power limits to the model 702 settings. A
 meter is read through models 201 to 204, 211 to 214 or 220; set its ``role``
 to ``site_meter`` or ``der_meter``, and ``power_sign`` when the meter's sign of
 real power is known.
@@ -106,11 +107,14 @@ class SunSpecConnector(BaseConnector):
         return self._without_missing_trip_curves(out, "modesEnabled")
 
     def _without_missing_trip_curves(self, values: dict[str, Any], key: str) -> dict[str, Any]:
-        """Clear the ride-through bits of ``values[key]`` for curves the device cannot take.
+        """Clear the bits of ``values[key]`` for controls the device cannot take.
 
-        Model 702 ``CtrlModes`` states a trip function as a whole, but a device
-        can implement its must-trip curve and not its may-trip one, and a curve it
-        lacks is declined. The server is not offered that control.
+        Model 702 ``CtrlModes`` states a function as a whole. A trip function's
+        device can implement its must-trip curve and not its may-trip one, and a
+        curve it lacks is declined. The target and delta setpoints need model
+        704's absolute ``WSet`` or ``VarSet``, which a device with the fixed
+        setpoint function may not implement. The server is not offered those
+        controls.
         """
         modes = values.get(key)
         if not isinstance(modes, int):
@@ -119,6 +123,12 @@ class SunSpecConnector(BaseConnector):
         for element, curve in convert.TRIP_CURVE.items():
             if curve not in supported:
                 modes &= ~(1 << convert.TRIP_MODE_BIT[element])
+        if not self._core.target_w_supported():
+            for bit in convert.TARGET_W_MODE_BITS:
+                modes &= ~(1 << bit)
+        if not self._core.target_var_supported():
+            for bit in convert.TARGET_VAR_MODE_BITS:
+                modes &= ~(1 << bit)
         values[key] = modes
         return values
 
@@ -135,14 +145,19 @@ class SunSpecConnector(BaseConnector):
     def supported_modes2(self) -> int | None:
         """Return the DERControlType2 bits this device can apply.
 
-        The connector implements opModMaxLimWAbsorb for every device, but a
-        device with no charge-rate limit applies nothing for it, so bit 7 is
-        left out for that device. The other bits follow the controls the
-        connector implements.
+        The connector implements every DERControlType2 limit except opModTargetV,
+        but a device applies one only where it has the register: the absorb
+        limits (bits 4 and 7) need a charge-rate limit, and each var or VA limit
+        the model 702 setting it lowers. A device without one is not offered the
+        control.
         """
         bits = implemented_modes2(self)
         if not self._core.charge_limit_supported():
             bits &= ~(1 << MODES2_BIT_OF_ELEMENT["opModMaxLimWAbsorb"])
+            bits &= ~(1 << MODES2_BIT_OF_ELEMENT["opModMaxLimPctWAbsorb"])
+        for bit, point in convert.SETTING_LIMIT_MODE2_BIT.items():
+            if not self._core.setting_limit_supported(point):
+                bits &= ~(1 << bit)
         return bits
 
     def _controls_lock(self) -> asyncio.Lock:

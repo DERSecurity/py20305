@@ -183,6 +183,47 @@ _P_LIM_PCT_CONTROLS: dict[str, str] = {
     "gen": "opModGenLimW",
 }
 
+#: The model 702 reactive and apparent power settings that IEEE 2030.5-2023's
+#: var and VA limits lower: each one's rating and scale factor. A limit lowers
+#: the setting for as long as it is in force, and the device's own setting is
+#: put back when the last one clears.
+_LIMIT_SETTINGS: dict[str, tuple[str, str]] = {
+    "VarMaxInj": ("VarMaxInjRtg", "Var_SF"),
+    "VarMaxAbs": ("VarMaxAbsRtg", "Var_SF"),
+    "VAMax": ("VAMaxRtg", "VA_SF"),
+    "VAChaRteMax": ("VAChaRteMaxRtg", "VA_SF"),
+}
+
+#: The model 702 setting each limit lowers (IEEE 2030.5-2023, DERControlBase).
+#: opModMaxLimVarInject and opModMaxLimVarAbsorb are var; the percent var limits
+#: are a percent of the base their refType names; opModMaxLimPctVAInject is a
+#: percent of setMaxVA (VAMax) and opModMaxLimPctVAAbsorb of
+#: setMaxChargeRateVA (VAChaRteMax).
+_SETTING_LIMIT_POINT: dict[str, str] = {
+    "opModMaxLimVarInject": "VarMaxInj",
+    "opModMaxLimPctVarInject": "VarMaxInj",
+    "opModMaxLimVarAbsorb": "VarMaxAbs",
+    "opModMaxLimPctVarAbsorb": "VarMaxAbs",
+    "opModMaxLimPctVAInject": "VAMax",
+    "opModMaxLimPctVAAbsorb": "VAChaRteMax",
+}
+
+#: The model 702 setting a percent var limit is a percent of, by its
+#: DERUnitRefType: 1 %setMaxW, 2 %setMaxVar, 8 %setMaxVA. 3 (%statVarAvail)
+#: changes with the DER's output, so no setting holds it.
+_PCT_VAR_BASE: dict[int, str] = {1: "WMax", 2: "VarMaxInj", 8: "VAMax"}
+
+#: Model 704 ``VarSetMod`` VARS: ``VarSet`` holds the setpoint in var.
+_VAR_SET_MOD_VARS = 4
+
+#: DeltaBidirectionalType 2 (SHALL NOT): a delta control must not switch the DER
+#: from absorbing to delivering, or back (IEEE 2030.5-2023).
+_DELTA_SHALL_NOT_CROSS = 2
+
+#: Inclusive bounds on the raw value of an ``int32`` SunSpec register.
+_I32_MIN = -(2**31)
+_I32_MAX = 2**31 - 1
+
 #: The CSIP-AUS DOE limits this connector can enforce, as their
 #: doeModesSupported / doeModesEnabled bits: opModGenLimW (bit 2) on model 704
 #: WMaxLimPct, and opModLoadLimW (bit 3) on model 702 WChaRteMax. CSIP-AUS v1.1a
@@ -280,6 +321,44 @@ def _rate_setting_is_supported(model_702: Any, slot: str, point: Any) -> bool:
         return False
     rating = getattr(model_702, _P_LIM_W_RATINGS[slot])
     return bool(rating.value)
+
+
+def _require_register_fit(
+    value: float, scale: int, low: int, high: int, label: str, point: str
+) -> None:
+    """Raise unless ``value`` encodes into a register bounded by ``low`` and ``high``.
+
+    The raw value is ``value / 10**scale``. An out-of-range one would fail inside
+    pysunspec2's encoder partway through a write, so it is refused first, typed,
+    and the control is reported as rejected rather than as not supported.
+    """
+    raw = round(value / (10**scale))
+    if not low <= raw <= high:
+        raise ConnectorValueError(
+            f"{label} {value} does not fit the {point} register at scale factor "
+            f"{scale} (encodes to {raw}, outside [{low}, {high}]). Refusing to write."
+        )
+
+
+def _positive(point: Any) -> float | None:
+    """Return a point's engineering value when it is implemented and above zero, else None."""
+    if point.value is None:
+        return None
+    value = _finite(point.cvalue)
+    return value if value is not None and value > 0 else None
+
+
+def _setting_is_supported(model_702: Any, point: str) -> bool:
+    """Return whether a model 702 var or VA setting can be limited on this device.
+
+    The setting must be implemented and its rating non-zero. A device that maps
+    the register but rates it at zero declares no such capability, as with the
+    active-power rate settings (see ``_rate_setting_is_supported``).
+    """
+    rating_name, _scale = _LIMIT_SETTINGS[point]
+    if getattr(model_702, point).value is None:
+        return False
+    return bool(getattr(model_702, rating_name).value)
 
 
 def _as_number(value: object, label: str, quantity: str) -> float:
@@ -589,9 +668,25 @@ class SunSpecModbusConnector:
         # merge. The charge-direction limits are recorded in ``_charge_limits``.
         self._p_lim_w_settings: dict[str, float | None] = {"inj": None}
         # The watts each active charge-direction limit asks for: opModMaxLimWAbsorb
-        # ("abs") and CSIP-AUS opModLoadLimW ("load"). Both land on model 702
-        # WChaRteMax, which takes the lower of the two -- see _set_charge_limit.
-        self._charge_limits: dict[str, float | None] = {"abs": None, "load": None}
+        # ("abs"), opModMaxLimPctWAbsorb ("abs_pct", converted to watts) and
+        # CSIP-AUS opModLoadLimW ("load"). All land on model 702 WChaRteMax,
+        # which takes the lowest -- see _set_charge_limit.
+        self._charge_limits: dict[str, float | None] = {
+            "abs": None,
+            "abs_pct": None,
+            "load": None,
+        }
+        # The var or VA each active setting limit asks for, by model 702 point
+        # and then by control; see _set_setting_limit.
+        self._setting_limits: dict[str, dict[str, float]] = {}
+        # The device's own value of each model 702 setting a limit lowered,
+        # captured before the first write and written back when the last limit
+        # on that setting clears.
+        self._setting_baseline: dict[str, float] = {}
+        # The reading each delta control started from: (delta, baseline) by
+        # control. Kept while the control stays in force with the same delta,
+        # so a repeated apply does not add the delta again.
+        self._delta_baseline: dict[str, tuple[float, float]] = {}
         # The device's own WMax, captured on the first mirror write of an inject
         # event and written back when the control clears. None means nothing is
         # mirrored, so there is nothing to restore.
@@ -786,6 +881,46 @@ class SunSpecModbusConnector:
             return False
         model = instances[0]
         return _rate_setting_is_supported(model, "abs", model.WChaRteMax)
+
+    def setting_limit_supported(self, point: str) -> bool:
+        """Return whether the device can take a limit on model 702 setting ``point``.
+
+        ``point`` is ``VarMaxInj``, ``VarMaxAbs``, ``VAMax`` or ``VAChaRteMax``. A
+        limit needs the setting implemented and a non-zero rating beside it, the
+        same test the active-power rate settings use. Answered from the values
+        the last read of model 702 left, so no request is sent to the device.
+        """
+        instances = self._target.models.get(702)
+        if not instances:
+            return False
+        return _setting_is_supported(instances[0], point)
+
+    def target_var_supported(self) -> bool:
+        """Return whether the device can take an absolute reactive power setpoint.
+
+        That is model 704 ``VarSet`` with ``VarSetMod``, which takes the VARS
+        mode. Answered from the scan's values.
+        """
+        instances = self._target.models.get(704)
+        if not instances:
+            return False
+        return not _unimplemented_points(instances[0], ("VarSetEna", "VarSetMod", "VarSet"))
+
+    def target_w_supported(self) -> bool:
+        """Return whether the device can take an absolute active power setpoint.
+
+        That is model 704 ``WSetMod`` with ``WSet``, or ``WSetPct`` as the
+        percent-of-WMax fallback. Answered from the scan's values.
+        """
+        instances = self._target.models.get(704)
+        if not instances:
+            return False
+        model = instances[0]
+        if _unimplemented_points(model, ("WSetEna", "WSetMod")):
+            return False
+        return not _unimplemented_points(model, ("WSet",)) or not _unimplemented_points(
+            model, ("WSetPct",)
+        )
 
     def _model_ids(self) -> list[int]:
         """Return the SunSpec model IDs the scan found, in ascending order.
@@ -1703,8 +1838,8 @@ class SunSpecModbusConnector:
         """Record one charge-direction limit and write WChaRteMax to match.
 
         WChaRteMax is a setting with no enable bit, so a limit cannot be switched
-        off, only replaced. While either limit is active the register holds the
-        lower of the two, which keeps either control from loosening the other.
+        off, only replaced. While any limit is active the register holds the
+        lowest of them, which keeps each control from loosening another.
 
         With no limit active the register is set to WChaRteMaxRtg, the value
         for no limit. A device with no charge limit in force runs to its
@@ -2226,7 +2361,9 @@ class SunSpecModbusConnector:
         model.WSetPct.cvalue = params.get("WSet", 0)
         model.write()
 
-    def _update_target_w_sync(self, params: dict[str, Any]) -> None:
+    def _update_target_w_sync(
+        self, params: dict[str, Any], control: str = "opModTargetW"
+    ) -> None:
         """Apply opModTargetW -- absolute active-power setpoint in watts.
 
         The translator (``connectors.modes.translate_target_w``) emits
@@ -2290,10 +2427,10 @@ class SunSpecModbusConnector:
                 # Narrowing only: the malformed-payload branch above returns
                 # when an enabled control carries no watts.
                 assert watts is not None
-                pct = self._watts_as_pct_of_wmax(watts, "opModTargetW")
+                pct = self._watts_as_pct_of_wmax(watts, control)
                 if pct is None:
                     self._control_unsupported(
-                        "opModTargetW",
+                        control,
                         "neither model 702 WMax nor WMaxRtg is available to convert the "
                         "watts to the percent model 704 WSetPct takes",
                     )
@@ -2301,7 +2438,7 @@ class SunSpecModbusConnector:
             else:
                 missing = _unimplemented_points(model, ("WSetMod", "WSet", "WSetPct"))
                 self._control_unsupported(
-                    "opModTargetW",
+                    control,
                     f"this device implements neither WSet nor WSetPct "
                     f"({', '.join(missing)} unimplemented, model 704)",
                 )
@@ -2324,6 +2461,265 @@ class SunSpecModbusConnector:
         model.WSetMod.value = 0  # W_MAX_PCT
         model.WSetPct.cvalue = pct
         model.write()
+
+    def _update_target_var_sync(
+        self, params: dict[str, Any], control: str = "opModTargetVar"
+    ) -> None:
+        """Apply opModTargetVar, an absolute reactive power setpoint in var.
+
+        IEEE 2030.5-2023 types it as a ReactivePower, positive when the DER
+        delivers vars (over-excited), which is the sign model 704 ``VarSet``
+        takes. Written in the VARS mode of ``VarSetMod`` with reactive power
+        priority, as opModFixedVar is. The setpoint is written before the enable
+        is raised, so a refused write leaves the function as it was.
+
+        Model 704 has one reactive power setpoint, which opModFixedVar also uses:
+        withdrawing either control lowers ``VarSetEna``.
+        """
+        model = self._get_model(704)
+        if params.get("mode_enable") != 1:
+            if model.VarSetEna.value is not None:
+                self._update_enable(model.VarSetEna, 0, "Set Reactive Power")
+            return
+
+        vars_ = _as_number(params.get("vars"), control, "var")
+        missing = _unimplemented_points(model, ("VarSetEna", "VarSetMod", "VarSet"))
+        if missing:
+            self._control_unsupported(
+                control,
+                f"this device does not implement {', '.join(missing)} (model 704)",
+            )
+        _require_register_fit(vars_, model.VarSet_SF.value, _I32_MIN, _I32_MAX, control, "var")
+        model.VarSetMod.value = _VAR_SET_MOD_VARS
+        model.VarSet.cvalue = vars_
+        if model.VarSetPri.value is not None:
+            model.VarSetPri.value = 1  # Reactive power priority
+        model.write()
+        self._update_enable(model.VarSetEna, 1, "Set Reactive Power")
+
+    def _update_delta_sync(self, params: dict[str, Any], kind: str) -> None:
+        """Apply opModDeltaW (``kind`` "w") or opModDeltaVar (``kind`` "var").
+
+        IEEE 2030.5-2023 defines each as a change in active (reactive) power
+        "relative to the current active (reactive) power input or output at the
+        time the DERControl begins". So the setpoint is the model 701 ``W``
+        (``Var``) reading taken when the control starts, plus the delta, applied
+        through the opModTargetW (opModTargetVar) write.
+
+        The starting reading is kept while the control stays in force with the
+        same delta, so applying it again does not add the delta a second time;
+        a different delta is a new control and starts from a new reading. The
+        ``bidirectional`` attribute (DeltaBidirectionalType) 2, SHALL NOT, keeps
+        the setpoint from crossing zero: a delta that would switch the DER from
+        absorbing to delivering, or back, stops at zero. 0 (MAY) and 1 (SHALL)
+        let it cross.
+        """
+        control = "opModDeltaW" if kind == "w" else "opModDeltaVar"
+        apply = self._update_target_w_sync if kind == "w" else self._update_target_var_sync
+        amount = "watts" if kind == "w" else "vars"
+
+        if params.get("mode_enable") != 1:
+            self._delta_baseline.pop(control, None)
+            apply({"mode_enable": 0}, control)
+            return
+
+        delta = _as_number(params.get("delta"), control, "delta")
+        held = self._delta_baseline.get(control)
+        if held is not None and held[0] == delta:
+            baseline = held[1]
+        else:
+            model_701 = self._get_model(701)
+            reading = _finite(model_701.W.cvalue if kind == "w" else model_701.Var.cvalue)
+            if reading is None:
+                self._control_unsupported(
+                    control,
+                    f"model 701 {'W' if kind == 'w' else 'Var'} gave no reading to apply "
+                    f"the change to",
+                )
+            baseline = reading
+
+        target = baseline + delta
+        if params.get("bidirectional") == _DELTA_SHALL_NOT_CROSS and baseline * target < 0:
+            target = 0.0
+        apply({"mode_enable": 1, amount: target}, control)
+        self._delta_baseline[control] = (delta, baseline)
+
+    def _update_p_lim_pct_abs_sync(self, params: dict[str, Any]) -> None:
+        """Apply opModMaxLimPctWAbsorb, an absorb limit as a percent of setMaxChargeRateW.
+
+        Converted to watts and recorded as a charge-direction limit on model 702
+        ``WChaRteMax``, beside opModMaxLimWAbsorb and CSIP-AUS opModLoadLimW; the
+        lowest applies (see ``_set_charge_limit``). The percent is of
+        ``WChaRteMaxRtg``: this connector writes the rating to ``WChaRteMax`` as
+        the setting with no charge limit in force, so the rating is the
+        device's setMaxChargeRateW whenever no limit lowers it.
+        """
+        control = "opModMaxLimPctWAbsorb"
+        if params.get("mode_enable") != 1:
+            self._set_charge_limit("abs_pct", None)
+            return
+
+        pct = _require_percent(params.get("pct"), control)
+        model_702 = self._get_model(702)
+        if not _rate_setting_is_supported(model_702, "abs", model_702.WChaRteMax):
+            self._control_unsupported(
+                control,
+                "this device declares no charge-rate limiting: model 702 WChaRteMax "
+                "is unimplemented or its WChaRteMaxRtg rating is zero",
+            )
+        watts = pct / 100 * model_702.WChaRteMaxRtg.cvalue
+        self._set_charge_limit("abs_pct", watts, model_702)
+
+    def _update_setting_limit_sync(self, params: dict[str, Any]) -> None:
+        """Apply one of the IEEE 2030.5-2023 reactive or apparent power limits.
+
+        Each lowers a model 702 setting (``_SETTING_LIMIT_POINT``):
+        opModMaxLimVarInject and opModMaxLimPctVarInject ``VarMaxInj``,
+        opModMaxLimVarAbsorb and opModMaxLimPctVarAbsorb ``VarMaxAbs``,
+        opModMaxLimPctVAInject ``VAMax`` and opModMaxLimPctVAAbsorb
+        ``VAChaRteMax``. ``params`` carries ``element``, ``mode_enable``, and
+        either ``amount`` (var) or ``pct`` with the ``ref_type`` its base comes
+        from.
+
+        A percent is converted with the device's own setting as the base:
+        %setMaxVA is ``VAMax``, %setMaxChargeRateVA ``VAChaRteMax``, %setMaxVar
+        ``VarMaxInj`` and %setMaxW ``WMax``, each as the device had it before a
+        limit lowered it. %statVarAvail changes with the DER's output, and a
+        setting holds a fixed value, so a percent of it is declined.
+        """
+        control = params["element"]
+        point = _SETTING_LIMIT_POINT[control]
+        if params.get("mode_enable") != 1:
+            self._set_setting_limit(point, control, None)
+            return
+
+        model_702 = self._get_model(702)
+        if not _setting_is_supported(model_702, point):
+            self._control_unsupported(
+                control,
+                f"this device declares no {point} limiting: model 702 {point} is "
+                f"unimplemented or its {_LIMIT_SETTINGS[point][0]} rating is zero",
+            )
+        if params.get("pct") is not None:
+            pct = _require_percent(params["pct"], control)
+            base = self._setting_limit_base(model_702, control, point, params.get("ref_type"))
+            amount = pct / 100 * base
+        else:
+            amount = _as_number(params.get("amount"), control, "var")
+            if amount < 0:
+                raise ConnectorValueError(
+                    f"{control} {amount} var is negative; IEEE 2030.5 types it as an "
+                    f"UnsignedReactivePower. Refusing to write."
+                )
+        self._set_setting_limit(point, control, amount, model_702)
+
+    def _setting_limit_base(
+        self, model_702: Any, control: str, point: str, ref_type: object
+    ) -> float:
+        """Return the value a percent limit is a percent of, or decline the control."""
+        if point == "VAMax":  # opModMaxLimPctVAInject: %setMaxVA
+            base_point = "VAMax"
+        elif point == "VAChaRteMax":  # opModMaxLimPctVAAbsorb: %setMaxChargeRateVA
+            base_point = "VAChaRteMax"
+        else:
+            var_base = _PCT_VAR_BASE.get(ref_type) if isinstance(ref_type, int) else None
+            if var_base is None:
+                self._control_unsupported(
+                    control,
+                    f"DERUnitRefType {ref_type!r} has no fixed model 702 base "
+                    f"(expected 1=%setMaxW, 2=%setMaxVar or 8=%setMaxVA; %statVarAvail "
+                    f"changes with the DER's output)",
+                )
+            base_point = var_base
+        base = self._own_setting(model_702, base_point)
+        if not base:
+            self._control_unsupported(
+                control,
+                f"model 702 gives no {base_point} setting or rating to take the percent of",
+            )
+        return base
+
+    def _own_setting(self, model_702: Any, point: str) -> float | None:
+        """Return the device's own value of a model 702 setting, before any limit here.
+
+        The value captured before this connector first lowered it, else the
+        setting as read, else its rating. Never more than the rating: a setting
+        above its rating is not a capacity the device has, and a device can
+        refuse a write above it.
+        """
+        rating_name = "WMaxRtg" if point == "WMax" else _LIMIT_SETTINGS[point][0]
+        rating = _positive(getattr(model_702, rating_name))
+        if point == "WMax" and self._wmax_baseline is not None:
+            own: float | None = self._wmax_baseline
+        elif point in self._setting_baseline:
+            own = self._setting_baseline[point]
+        else:
+            own = _positive(getattr(model_702, point))
+        if own is None:
+            return rating
+        return min(own, rating) if rating is not None else own
+
+    def _set_setting_limit(
+        self, point: str, control: str, amount: float | None, model_702: Any | None = None
+    ) -> None:
+        """Record one limit on a model 702 setting and write the setting to match.
+
+        While any limit on the setting is in force it holds the lowest of them,
+        and never more than the device's own value, so no limit loosens another
+        or the device's own setting. When the last one clears, the device's own
+        value is written back.
+
+        The device's own value is captured just before the first write and kept
+        in memory, held to the setting's rating (see ``_own_setting``). After a
+        restart while a limit is in force it is gone, so the clear leaves the
+        setting as it is rather than guess a value. Writing the
+        rating instead, as the active-power rate settings do, could raise a var
+        or VA setting above what the installation set it to.
+
+        The record changes only once the write goes through, so a refused write
+        leaves the earlier one standing.
+        """
+        limits = self._setting_limits.setdefault(point, {})
+        previous = dict(limits)
+        if amount is None:
+            limits.pop(control, None)
+        else:
+            limits[control] = amount
+        try:
+            if not limits:
+                if point not in self._setting_baseline:
+                    return
+                if model_702 is None:
+                    model_702 = self._get_model(702)
+                own = self._own_setting(model_702, point)
+                if own is not None:
+                    self._write_setting(model_702, point, own, control)
+                del self._setting_baseline[point]
+                return
+            if model_702 is None:
+                model_702 = self._get_model(702)
+            captured = point not in self._setting_baseline
+            own = self._own_setting(model_702, point)
+            if own is None:
+                self._control_unsupported(
+                    control, f"model 702 gives no {point} setting or rating to limit"
+                )
+            target = min(min(limits.values()), own)
+            self._write_setting(model_702, point, target, control)
+            if captured:
+                self._setting_baseline[point] = own
+        except Exception:
+            self._setting_limits[point] = previous
+            raise
+
+    @staticmethod
+    def _write_setting(model_702: Any, point: str, value: float, control: str) -> None:
+        """Write ``value`` to a model 702 var or VA setting, refusing one that will not fit."""
+        _rating, scale_name = _LIMIT_SETTINGS[point]
+        scale = getattr(model_702, scale_name).value or 0
+        _require_register_fit(value, scale, _U16_MIN, _U16_MAX, control, point)
+        getattr(model_702, point).cvalue = value
+        model_702.write()
 
     def _update_const_pf_sync(self, params: dict[str, Any]) -> None:
         """Apply or withdraw each fixed power factor, injection and absorption on their own.
@@ -2481,6 +2877,31 @@ class SunSpecModbusConnector:
     async def update_target_w(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
             await asyncio.to_thread(self._update_target_w_sync, params)
+        return None
+
+    async def update_target_var(self, params: dict[str, Any]) -> ConnectorPayload:
+        async with self._get_lock():
+            await asyncio.to_thread(self._update_target_var_sync, params)
+        return None
+
+    async def update_delta_w(self, params: dict[str, Any]) -> ConnectorPayload:
+        async with self._get_lock():
+            await asyncio.to_thread(self._update_delta_sync, params, "w")
+        return None
+
+    async def update_delta_var(self, params: dict[str, Any]) -> ConnectorPayload:
+        async with self._get_lock():
+            await asyncio.to_thread(self._update_delta_sync, params, "var")
+        return None
+
+    async def update_p_lim_pct_abs(self, params: dict[str, Any]) -> ConnectorPayload:
+        async with self._get_lock():
+            await asyncio.to_thread(self._update_p_lim_pct_abs_sync, params)
+        return None
+
+    async def update_setting_limit(self, params: dict[str, Any]) -> ConnectorPayload:
+        async with self._get_lock():
+            await asyncio.to_thread(self._update_setting_limit_sync, params)
         return None
 
     async def update_const_pf(self, params: dict[str, Any]) -> ConnectorPayload:
