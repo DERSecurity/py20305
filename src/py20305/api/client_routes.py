@@ -364,7 +364,13 @@ def create_client_router(
 
     @router.get("/programs", summary="List the discovered DER programs")
     async def get_programs() -> dict[str, Any]:
-        """Return the DERPrograms the client discovered, with their controls and curves."""
+        """Return the DERPrograms the client discovered.
+
+        Each entry has the program's href, primacy, description and
+        DefaultDERControl, and the number of DERControls and DERCurves it holds
+        (``der_controls_count``, ``der_curves_count``). Read ``/derc_controls``
+        or ``/events`` for the controls themselves.
+        """
         service = service_getter()
         if service is None:
             return {"programs": []}
@@ -620,7 +626,8 @@ def create_client_router(
     async def tls_ca(request: Request) -> dict[str, Any]:
         """Replace the CA certificates the client trusts, and start a new TLS session.
 
-        JSON body: ``ca_cert``, the CA certificate in PEM. The call fails without it.
+        JSON body: ``ca_cert``, the path of a PEM CA bundle on the client host.
+        The call fails without it.
         """
         logger.info("TLS CA update requested via API")
         service = service_getter()
