@@ -127,8 +127,12 @@ duration in seconds is the SunSpec `Tms`, and its level is the SunSpec `V`, in
 percent of nominal voltage, or `Hz` (IEEE 2030.5-2023 10.10.4.3.2). A model
 holds its must-trip, may-trip and momentary-cessation curves in one curve set,
 so the curves of one model are written and adopted together, and a curve no
-control sets keeps the device's own points. The function is enabled after the
-set is adopted. The connector records the device's own curves and enable state
+control sets keeps the device's own points. The connector stages the curves in
+the first writable curve set after curve 1, which is the set in force, adopts
+them from that set, and restores through the same set; the device's other curve
+sets are not changed. A curve's points are written in the order the control
+lists them: the connector does not sort them or check their order. The function
+is enabled after the set is adopted. The connector records the device's own curves and enable state
 before it first writes a model, writes a withdrawn curve back from them, and
 writes all of them back, with the enable state, once no control sets any curve
 of that model. That record is held in memory only: if the client restarts while
