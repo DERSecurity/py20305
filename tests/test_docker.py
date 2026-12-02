@@ -103,7 +103,27 @@ class TestRuntimeCarriesOnlyTheArtifact:
     def test_the_build_is_multi_stage(self, dockerfile: str):
         """So the runtime image holds neither the build backend nor the sources."""
         stages = re.findall(r"^FROM\s+\S+\s+AS\s+(\S+)", dockerfile, re.MULTILINE)
-        assert stages == ["build", "runtime"]
+        assert stages == ["uv", "build", "runtime"]
+
+    def test_the_runtime_does_not_copy_uv(self, dockerfile: str):
+        """uv reads the lock in the build stage and is not part of what ships."""
+        runtime = dockerfile.split("AS runtime", 1)[1]
+        assert "--from=uv" not in runtime
+
+
+class TestImagesArePinned:
+    def test_every_base_image_is_pinned_by_digest(self, dockerfile: str):
+        """A tag can be moved to different contents; a digest cannot."""
+        images = re.findall(r"^FROM\s+(\S+)", dockerfile, re.MULTILINE)
+        assert images
+        for image in images:
+            assert re.search(r":[^@]+@sha256:[0-9a-f]{64}$", image), image
+
+    def test_the_dependencies_are_installed_hash_checked(self, dockerfile: str):
+        """pip refuses any file whose hash differs from the one in uv.lock."""
+        runtime = dockerfile.split("AS runtime", 1)[1]
+        assert "--require-hashes" in runtime
+        assert "pip install --no-cache-dir --no-deps /tmp/py20305-*.whl" in runtime
 
     def test_the_runtime_installs_a_wheel_not_the_source_tree(self, dockerfile: str):
         runtime = dockerfile.split("AS runtime", 1)[1]

@@ -34,14 +34,17 @@ uv sync --extra dev                                 # installs the versions uv.l
 source .venv/bin/activate                           # Windows: .venv\Scripts\activate
 ```
 
-`uv.lock` pins the versions CI tests against. It is not part of the package:
-`pip install py20305` still resolves the ranges in `pyproject.toml`. After
-changing a dependency in `pyproject.toml`, run `uv lock` and commit both files
-together; CI fails with `--locked` when they disagree. Dependabot proposes the
-lock updates for new upstream releases every week. A weekly workflow,
-`Latest dependencies`, installs the newest versions the ranges allow and runs
-the unit suite, so an upstream release that breaks consumers is found without
-waiting for the lock to catch up.
+`uv.lock` pins the versions CI tests against. It also pins the tools that
+build and check the distributions (the `build` and `release` dependency groups)
+and the dependencies the container images install, all with their hashes. It is
+not part of the package: `pip install py20305` still resolves the ranges in
+`pyproject.toml`. After changing a dependency in `pyproject.toml`, run
+`uv lock` and commit both files together; CI fails with `--locked` when they
+disagree. Dependabot proposes the lock updates for new upstream releases every
+week. A weekly workflow, `Latest dependencies`, installs the newest versions
+the ranges allow and runs the unit suite, so an upstream release that breaks
+consumers is found without waiting for the lock to catch up. That workflow is
+the one install that is deliberately not pinned.
 
 Then:
 

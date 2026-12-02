@@ -27,6 +27,9 @@ on:
     paths:
       - "fuzz/**"
       - ".clusterfuzzlite/**"
+      # The build image installs its dependencies from the lock.
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/fuzz.yml"
   workflow_dispatch:
 
