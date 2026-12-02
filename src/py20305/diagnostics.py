@@ -239,6 +239,14 @@ def init_store(store: DiagnosticsStore | None = None) -> DiagnosticsStore:
     return _store
 
 
+def one_line(text: str) -> str:
+    """Return ``text`` with CR and LF escaped, so it cannot start a new log line.
+
+    Use it on any value from a peer or a request before it is logged.
+    """
+    return text.replace("\r", "\\r").replace("\n", "\\n")
+
+
 def get_store() -> DiagnosticsStore | None:
     """Return the module-level store, or ``None`` if not yet initialised."""
     return _store
@@ -278,13 +286,14 @@ def report(
     don't need to guard.
     """
     log_level = _LEVEL_TO_LOGLEVEL[level]
+    log_message = one_line(message)
     if exc_info:
         # Forward only when truthy so the resulting LogRecord's exc_info is
         # left at its default (None) for callers that opted out -- matching
         # plain logger.warning(msg) behavior.
-        _logger.log(log_level, message, exc_info=exc_info)
+        _logger.log(log_level, log_message, exc_info=exc_info)
     else:
-        _logger.log(log_level, message)
+        _logger.log(log_level, log_message)
     store = _store
     if store is None:
         return

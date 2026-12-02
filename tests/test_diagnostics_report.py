@@ -40,6 +40,16 @@ def test_report_emits_log_and_store(
     assert snap["warnings"][0]["source"] == "unit-test"
 
 
+def test_report_escapes_line_breaks_in_the_log_and_keeps_the_stored_message(
+    diag_store: DiagnosticsStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="py20305.diagnostics"):
+        report("warnings", "bad value\r\nFORGED ENTRY")
+
+    assert [r.getMessage() for r in caplog.records] == ["bad value\\r\\nFORGED ENTRY"]
+    assert diag_store.snapshot()["warnings"][0]["message"] == "bad value\r\nFORGED ENTRY"
+
+
 def test_report_levels_map_to_log_levels(
     diag_store: DiagnosticsStore, caplog: pytest.LogCaptureFixture
 ) -> None:
