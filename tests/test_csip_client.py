@@ -895,6 +895,57 @@ async def test_derp_poll_after_a_failed_rediscovery_does_not_prune_programs(
 
 
 @pytest.mark.asyncio
+async def test_a_failed_rediscovery_is_retried_until_one_completes(client: CsipClient):
+    """One failed pass leaves the state partial; a retry rebuilds it without a trigger."""
+    client._rediscovery_retry_delay = 0.01
+    completed = asyncio.Event()
+    calls = 0
+
+    async def discover(*_args: object, **_kwargs: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise Sep2ConnectionError("connect failed after 3 attempts")
+        completed.set()
+
+    with (
+        patch("py20305.client.csip_client.discover", side_effect=discover),
+        patch(
+            "py20305.client.csip_client.refresh_function_set_assignments",
+            new_callable=AsyncMock,
+        ),
+        patch("py20305.client.csip_client.refresh_der_programs", new_callable=AsyncMock),
+        patch("py20305.client.csip_client.refresh_der_controls", new_callable=AsyncMock),
+    ):
+        assert not await client.trigger_rediscovery()
+        assert client._rediscovery_error is not None
+        await asyncio.wait_for(completed.wait(), 1)
+        while client._rediscovery_lock.locked():
+            await asyncio.sleep(0.01)
+
+    assert calls == 2
+    assert client._rediscovery_error is None
+    assert client._rediscovery_retry_task is None
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_a_waiting_rediscovery_retry(client: CsipClient):
+    """A retry still waiting when the client shuts down is cancelled, not run."""
+    with patch(
+        "py20305.client.csip_client.discover",
+        side_effect=Sep2ConnectionError("connect failed after 3 attempts"),
+    ) as mock_discover:
+        assert not await client.trigger_rediscovery()
+        retry = client._rediscovery_retry_task
+        assert retry is not None and not retry.done()
+        await client.shutdown()
+
+    assert retry.cancelled()
+    assert mock_discover.call_count == 1
+
+
+@pytest.mark.asyncio
 async def test_rediscovery_waits_for_a_derp_poll_in_flight_before_clearing_state(
     client: CsipClient,
 ):

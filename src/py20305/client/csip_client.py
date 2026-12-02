@@ -108,6 +108,13 @@ _MAX_REDISCOVERY_PASSES = 5
 # How often a deferred notification re-poll checks whether rediscovery finished.
 _REDISCOVERY_WAIT_INTERVAL_S = 0.1
 
+# Delay before retrying a rediscovery that failed partway, doubled after each
+# failed retry up to the maximum. A failed pass leaves the state partial, and
+# DERProgram polls do not prune programs until a rediscovery completes, so the
+# client keeps retrying rather than waiting for a notification or a reconnect.
+_REDISCOVERY_RETRY_INITIAL_S = 30.0
+_REDISCOVERY_RETRY_MAX_S = 600.0
+
 # Longest sleep of the tariff boundary timer between clock checks. Re-checking
 # lets a wall-clock step or a new server time offset move the firing time.
 _TARIFF_TIMER_TICK_S = 1.0
@@ -351,6 +358,9 @@ class CsipClient:
         #: Set when trigger_rediscovery() is called while rediscovery is already running.
         #: The running rediscovery will loop once more after completing.
         self._rediscovery_pending = False
+        #: Timer task that retries a failed rediscovery, and the delay before it.
+        self._rediscovery_retry_task: asyncio.Task[None] | None = None
+        self._rediscovery_retry_delay = _REDISCOVERY_RETRY_INITIAL_S
         #: One-shot guard for the "no SubscriptionListLink anywhere" warning.
         #: ``_auto_subscribe`` is called on every poll (default 900s) and after every
         #: rediscovery; without this guard a server that never exposes the link would
@@ -1409,7 +1419,8 @@ class CsipClient:
                 # The last rediscovery failed partway, so the state holds only
                 # the EndDevices it walked. Pruning on it would cancel the
                 # events of programs on the rest. Leave program removal to the
-                # next rediscovery that completes.
+                # next rediscovery that completes; a failed one is retried on a
+                # timer (_schedule_rediscovery_retry).
                 logger.debug(
                     "Polling derp: last rediscovery failed; refreshing the controls of "
                     "known programs without pruning programs"
@@ -2408,6 +2419,48 @@ class CsipClient:
         logger.info("Resource deleted: %s, triggering rediscovery", subscribed_resource)
         await self._rediscover_for_notification(raise_failures)
 
+    def _schedule_rediscovery_retry(self) -> None:
+        """Retry a failed rediscovery after a delay that doubles on each failure.
+
+        Runs in its own task: a rediscovery cancels the poll tasks, which may
+        include the task whose poll started the failed pass. A retry that is
+        already waiting is kept.
+        """
+        if self._shutdown_event.is_set():
+            return
+        task = self._rediscovery_retry_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            return
+        delay = self._rediscovery_retry_delay
+        self._rediscovery_retry_delay = min(delay * 2, _REDISCOVERY_RETRY_MAX_S)
+        self._rediscovery_retry_task = asyncio.create_task(
+            self._retry_rediscovery(delay), name="rediscovery-retry"
+        )
+
+    async def _retry_rediscovery(self, delay: float) -> None:
+        """Wait ``delay`` seconds, then run the rediscovery again."""
+        await asyncio.sleep(delay)
+        logger.info("Retrying rediscovery after a failed pass")
+        await self.trigger_rediscovery()
+
+    def _stop_rediscovery_retry(self) -> None:
+        """Cancel a waiting retry and reset its delay after a rediscovery completes."""
+        self._rediscovery_retry_delay = _REDISCOVERY_RETRY_INITIAL_S
+        task = self._rediscovery_retry_task
+        self._rediscovery_retry_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _cancel_rediscovery_retry(self) -> None:
+        """Cancel a waiting rediscovery retry and wait for it to stop."""
+        task = self._rediscovery_retry_task
+        self._rediscovery_retry_task = None
+        if task is None or task.done() or task is asyncio.current_task():
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
     async def trigger_rediscovery(self) -> bool:
         """Re-run discovery and restart polling. Safe to call concurrently.
 
@@ -2582,6 +2635,7 @@ class CsipClient:
                             await self._event_processor.process_controls(href)
                         self._start_polls()
                         self._rediscovery_error = None
+                        self._stop_rediscovery_retry()
                         self._last_completed_pass = this_pass
                         logger.info("Rediscovery complete")
                     except Exception as exc:
@@ -2604,6 +2658,7 @@ class CsipClient:
                         )
                         self._rediscovery_error = exc
                         self._start_polls()
+                        self._schedule_rediscovery_retry()
                         return False
                 if not self._rediscovery_pending:
                     break
@@ -2732,6 +2787,7 @@ class CsipClient:
         await self._stop_comm_loss_simulation_expiry()
         await self._cancel_notification_followups()
         await self._cancel_tariff_timer()
+        await self._cancel_rediscovery_retry()
         if self._renewal_task and not self._renewal_task.done():
             self._renewal_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
