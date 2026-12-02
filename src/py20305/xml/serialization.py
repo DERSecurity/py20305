@@ -137,14 +137,17 @@ def from_xml(xml: bytes | str, model_type: type[T]) -> T:
         return _parser.from_string(text, model_type)
     except XmlParseError:
         raise
-    except ValueError as exc:
-        # All known parse failure modes derive from ValueError:
+    except (ValueError, TypeError) as exc:
+        # Most parse failure modes derive from ValueError:
         # ``xsdata.exceptions.ParserError`` (lxml-level XML errors),
         # ``ConverterError`` (xsdata type conversion failures), and
         # ``pydantic.ValidationError`` (model field validation, which
         # fires when the root element is wrong or required attributes
         # are absent -- this is the path the user's "empty 200" and
         # "wrong root element" bugs travelled before being wrapped).
+        # xsdata raises TypeError for well-formed XML with stray text after
+        # a child element in a type that has a wildcard, such as
+        # ``<Time><currentTime>1</currentTime>x</Time>``.
         snippet = " ".join(text[:200].split())
         if body_length == 0:
             detail = "empty body"
