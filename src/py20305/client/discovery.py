@@ -586,6 +586,8 @@ async def _discover_programs_from_pages(
             derp_state = await _discover_program(client, derp, derp_href)
             derp_state.discovered_from_fsa_href = fsa_href
             state.der_programs[derp_href] = derp_state
+            if not derp_state.default_dercontrol_unread:
+                state.last_read_defaults[derp_href] = derp_state.default_dercontrol
             logger.debug(
                 "Discovered program %s (primacy=%d)",
                 derp_href,
@@ -1023,6 +1025,7 @@ async def refresh_der_controls(client: Sep2Client, state: DiscoveredState) -> No
                 if _read_lands(derp_state, "default_dercontrol", ticket):
                     derp_state.default_dercontrol = dderc
                     derp_state.default_dercontrol_unread = False
+                    state.last_read_defaults[derp_state.href] = derp_state.default_dercontrol
             except Sep2ProtocolError as exc:
                 if exc.status_code in (404, 204):
                     logger.debug(
@@ -1031,6 +1034,7 @@ async def refresh_der_controls(client: Sep2Client, state: DiscoveredState) -> No
                     if _read_lands(derp_state, "default_dercontrol", ticket):
                         derp_state.default_dercontrol = None
                         derp_state.default_dercontrol_unread = False
+                        state.last_read_defaults[derp_state.href] = derp_state.default_dercontrol
                 else:
                     raise
             except Sep2PayloadError as exc:
@@ -1049,6 +1053,7 @@ async def refresh_der_controls(client: Sep2Client, state: DiscoveredState) -> No
             # Server removed the DefaultDERControl link — clear cached value
             derp_state.default_dercontrol = None
             derp_state.default_dercontrol_unread = False
+            state.last_read_defaults[derp_state.href] = derp_state.default_dercontrol
 
         # Refresh DERCurve list before controls, so any new curves a fresh
         # control might reference are already cached when the translation
@@ -1126,6 +1131,7 @@ async def refresh_der_controls_for_program(
             if _read_lands(derp_state, "default_dercontrol", ticket):
                 derp_state.default_dercontrol = dderc
                 derp_state.default_dercontrol_unread = False
+                state.last_read_defaults[derp_state.href] = derp_state.default_dercontrol
         except Sep2ProtocolError as exc:
             if exc.status_code in (404, 204):
                 logger.debug(
@@ -1136,6 +1142,7 @@ async def refresh_der_controls_for_program(
                 if _read_lands(derp_state, "default_dercontrol", ticket):
                     derp_state.default_dercontrol = None
                     derp_state.default_dercontrol_unread = False
+                    state.last_read_defaults[derp_state.href] = derp_state.default_dercontrol
             else:
                 raise
         except Sep2PayloadError as exc:
@@ -1157,6 +1164,7 @@ async def refresh_der_controls_for_program(
     elif _read_lands(derp_state, "default_dercontrol", ticket):
         derp_state.default_dercontrol = None
         derp_state.default_dercontrol_unread = False
+        state.last_read_defaults[derp_state.href] = derp_state.default_dercontrol
 
     # Refresh DERCurve list before controls so any newly-referenced curves
     # are cached when the translation layer resolves curve links.
@@ -1494,6 +1502,8 @@ async def refresh_der_programs(
                     derp_state = await _discover_program(client, derp, derp_href)
                     derp_state.discovered_from_fsa_href = fsa_href
                     state.der_programs[derp_href] = derp_state
+                    if not derp_state.default_dercontrol_unread:
+                        state.last_read_defaults[derp_href] = derp_state.default_dercontrol
                     logger.info(
                         "Discovered new program %s (primacy=%d) during refresh",
                         derp_href,

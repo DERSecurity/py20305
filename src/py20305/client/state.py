@@ -234,6 +234,11 @@ class DiscoveredState:
     self_device: SelfDeviceState | None = None
     end_devices: dict[str, EndDeviceState] = field(default_factory=dict)
     der_programs: dict[str, DerProgramState] = field(default_factory=dict)
+    #: The latest DefaultDERControl each program's reads returned, by program
+    #: href, None for one confirmed absent. Kept across :meth:`clear`, so a
+    #: default whose read fails during a rediscovery falls back to the last
+    #: one the server served, not to one the event processor saw earlier.
+    last_read_defaults: dict[str, DefaultDercontrol | None] = field(default_factory=dict)
     device_mapping: DeviceMapping = field(default_factory=DeviceMapping)
     poll_rates: dict[str, int | None] = field(default_factory=dict)
     csip_aus_mode: bool = False

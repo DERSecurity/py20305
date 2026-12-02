@@ -1875,10 +1875,14 @@ class CsipClient:
 
         A DERControlList or DefaultDERControl is read for its program alone; a
         DERProgramList, FSAList, EndDeviceList or tariff list by the poll that
-        covers it. Skipped while a rediscovery runs, since that reads every
-        resource. A failure is logged and left to the resource's scheduled poll.
+        covers it. While a rediscovery runs, each read is deferred until it
+        finishes. A failure is logged and left to the resource's scheduled poll.
         """
         if self._rediscovery_lock.locked():
+            # The rediscovery may already have read these resources before the
+            # change, so read each again once it finishes.
+            for resource, rtype in resources:
+                self._schedule_notification_followup(resource, rtype, after_dedup_window=False)
             return
         kinds = {rtype for _resource, rtype in resources}
         controls = [r for r, t in resources if t in ("DERControlList", "DefaultDERControl")]

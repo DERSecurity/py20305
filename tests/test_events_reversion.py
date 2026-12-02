@@ -746,6 +746,83 @@ class TestRemovalOwnership:
         assert [r.status for r in _responses(http)] == [ResponseCode.CANCELLED.value]
 
 
+class TestRemovalRetries:
+    @pytest.mark.asyncio
+    async def test_a_removed_program_still_retries_a_failed_withdrawal(self) -> None:
+        connector = _FailsOnce()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [],
+        )
+        state = _state(program)
+        processor = _processor(state, connector, _http())
+
+        await processor.process_controls("/derp/1")
+        program.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        assert connector.failed
+        assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 2500}
+
+        # The server then removes the whole program.
+        processor.cancel_program("/derp/1")
+        del state.der_programs["/derp/1"]
+        await processor.release_cancelled_program("/derp/1")
+        await processor.shutdown()
+
+        assert connector.of("fixed_w")[-1] == {"enabled": False}
+
+    @pytest.mark.asyncio
+    async def test_a_refused_initial_default_is_sent_again(self) -> None:
+        connector = _Recorder()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [],
+        )
+        processor = _processor(_state(program), connector, _http())
+        refusing = AsyncMock(side_effect=[False, True])
+        processor._dispatcher.apply_default_control = refusing  # type: ignore[method-assign]
+
+        await processor.process_controls("/derp/1")
+        await processor.process_controls("/derp/1")
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert refusing.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_an_unread_default_falls_back_to_the_latest_read(self) -> None:
+        connector = _Recorder()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [_control(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=6000)))],
+        )
+        state = _state(program)
+        processor = _processor(state, connector, _http())
+        await processor.process_controls("/derp/1")
+
+        # A later read returned a new default that no pass processed, then a
+        # rediscovery's read of it failed.
+        state.last_read_defaults["/derp/1"] = _default(
+            DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=3500)),
+            mrid=b"\x22" * 16,
+        )
+        program.default_dercontrol = None
+        program.default_dercontrol_unread = True
+        program.der_controls = [
+            _control(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=6000)), status=2)
+        ]
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 3500}
+
+
 class TestDefaultReadFailure:
     @pytest.mark.asyncio
     async def test_discovery_marks_a_default_that_did_not_parse(self) -> None:

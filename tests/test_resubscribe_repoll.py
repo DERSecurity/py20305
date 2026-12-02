@@ -318,13 +318,17 @@ class TestReestablishedSubscription:
         targeted.assert_awaited_once_with("/derp/1/derc")
 
     @pytest.mark.asyncio
-    async def test_nothing_is_read_while_a_rediscovery_runs(self) -> None:
+    async def test_a_read_during_a_rediscovery_is_deferred_until_it_ends(self) -> None:
         client = _client_with(_FakeManager())
-        with patch.object(client, "_do_poll_fsa", new_callable=AsyncMock) as poll_fsa:
+        with (
+            patch.object(client, "_do_poll_fsa", new_callable=AsyncMock) as poll_fsa,
+            patch.object(client, "_schedule_notification_followup") as followup,
+        ):
             async with client._rediscovery_lock:
                 await client._repoll_resources([("/edev/1/fsa", "FSAList")], "a test")
 
         poll_fsa.assert_not_awaited()
+        followup.assert_called_once_with("/edev/1/fsa", "FSAList", after_dedup_window=False)
 
 
 class TestForcedFsaRefresh:

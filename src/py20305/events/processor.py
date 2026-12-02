@@ -345,6 +345,10 @@ class EventProcessor:
         #: not clear it, so it still says whose value a device was running
         #: when that program removes it.
         self._default_writers: dict[tuple[bytes, str], str] = {}
+        #: Held while default values are released or the initial default pass
+        #: writes, so a release still in flight cannot land after a pass that
+        #: restored the same mode.
+        self._default_writes = asyncio.Lock()
         self._timer_mgr = EventTimerManager(shutdown)
         self._mode_tracker = ActiveModeTracker()
         self._closed = False
@@ -653,16 +657,17 @@ class EventProcessor:
         self._forget_unstored_no_longer_served(program_href)
         self._response_tracker.prune(now)
 
-        # Stop applying any value the server took out of the default since the
-        # last pass, before the default is written again without it.
-        await self._release_removed_default_values(program_href)
-        if self._closed:
-            return
+        async with self._default_writes:
+            # Stop applying any value the server took out of the default since
+            # the last pass, before the default is written again without it.
+            await self._release_removed_default_values(program_href)
+            if self._closed:
+                return
 
-        # Apply DDERC to devices that have no active events.
-        # Per IEEE 2030.5 §10.10, the DefaultDERControl is the baseline
-        # operating state and should be active whenever no event overrides it.
-        await self._apply_initial_dderc(program_href)
+            # Apply DDERC to devices that have no active events.
+            # Per IEEE 2030.5 §10.10, the DefaultDERControl is the baseline
+            # operating state and should be active whenever no event overrides it.
+            await self._apply_initial_dderc(program_href)
 
     def _absent_from_current_list(self, program_href: str, mrid: bytes) -> bool:
         """Return True when the program's current complete DERControl list omits ``mrid``.
@@ -712,8 +717,6 @@ class EventProcessor:
         # bounded by live program count.
         self._relay_snapshots.pop(("default_baseline", program_href), None)
         self._last_defaults.pop(program_href, None)
-        for key in [key for key in self._pending_removals if key[0] == program_href]:
-            del self._pending_removals[key]
         for mrid, program in list(self._audit_unstored_seen.items()):
             if program == program_href:
                 del self._audit_unstored_seen[mrid]
@@ -742,6 +745,10 @@ class EventProcessor:
             await self._apply_dderc_fallback(record)
             if self._closed:
                 return
+        # Values removed from the program's default and not yet released still
+        # owe the device their release.
+        async with self._default_writes:
+            await self._settle_default_removals(program_href, frozenset())
 
     async def shutdown(self) -> None:
         """Cancel all event timers + in-flight background tasks and mark closed."""
@@ -3173,6 +3180,9 @@ class EventProcessor:
             if removed:
                 self._record_default_removals(program_href, previous, current, removed)
         await self._settle_default_removals(program_href, carried_now)
+        gone = {key[0] for key in self._pending_removals} - set(self._state.der_programs)
+        for orphan in sorted(gone):
+            await self._settle_default_removals(orphan, frozenset())
 
     def _owning_events(self) -> list[EventRecord]:
         """Return the events that hold modes on their devices now.
@@ -3276,8 +3286,8 @@ class EventProcessor:
         for key in keys:
             dev_href = key[1]
             lfdi = self._get_device_lfdi(dev_href)
-            if lfdi is None or dev_href not in devices:
-                # The device left the program; its release is handled there.
+            if lfdi is None or dev_href in self._released:
+                # The device is unknown, or another process acts for it now.
                 del self._pending_removals[key]
                 continue
             todo = [r for r in self._pending_removals[key] if not r.dispatched]
@@ -3440,12 +3450,15 @@ class EventProcessor:
     def _effective_default(self, program: DerProgramState) -> DefaultDercontrol | None:
         """Return the default that governs for ``program``.
 
-        The default as last read, or, when the last read failed, the last
-        default read successfully. A rediscovery rebuilds a program's state,
+        The default as last read, or, when the last read failed, the latest
+        default a read returned, whether or not a pass processed it. A
+        rediscovery rebuilds a program's state,
         so a default that did not parse then would otherwise count as absent
         and its values would be released, a disconnect included.
         """
         if program.default_dercontrol_unread:
+            if program.href in self._state.last_read_defaults:
+                return self._state.last_read_defaults[program.href]
             return self._last_defaults.get(program.href, program.default_dercontrol)
         return program.default_dercontrol
 
@@ -3496,6 +3509,11 @@ class EventProcessor:
                 logger.debug("Default control not applied: %s", result)
             elif isinstance(result, Exception):
                 return result
+            elif result is False:
+                # A command gate refused a write. Left unrecorded, so a later
+                # pass sends the default again once the client may command
+                # the device.
+                return RuntimeError("a command gate refused the default control")
         return None
 
     @staticmethod
