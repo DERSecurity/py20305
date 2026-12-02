@@ -474,13 +474,20 @@ async def post_default_response(
     modes: DercontrolBase,
     now_ts: int | None = None,
     supported_modes2: int | None = None,
-) -> None:
+) -> bool:
     """Post a DefaultDERControlResponse for ``dderc`` to its replyTo.
 
     ``modes`` holds the DERControl Modes the response applies to: a
-    DERControlBase with only those elements set. Skipped when the default's
-    responseRequired does not ask for ``code``, when it names no replyTo, and
-    when this (mRID, code, LFDI) was already answered.
+    DERControlBase with only those elements set. Nothing is sent when the
+    default's responseRequired does not ask for ``code`` or it names no
+    replyTo.
+
+    Not deduplicated on (mRID, code, LFDI) as event responses are: a default
+    keeps its mRID while the server removes one value and then another, and
+    each removal is its own response. The caller posts each removal once.
+
+    Returns True when nothing more is owed: the response was posted, or none
+    was asked for. False when the POST failed, so the caller can try again.
     """
     mrid = dderc.m_rid.value
     if not response_required_allows(dderc.response_required, code):
@@ -490,7 +497,7 @@ async def post_default_response(
             code.name,
             mrid.hex()[:8],
         )
-        return
+        return True
     path = dderc.reply_to
     if not path:
         logger.debug(
@@ -498,14 +505,10 @@ async def post_default_response(
             mrid.hex()[:8],
             code.name,
         )
-        return
-    if not await tracker.reserve(mrid, code, lfdi):
-        logger.debug("Skipping duplicate default response mrid=%s code=%s", mrid.hex(), code.name)
-        return
+        return True
 
-    sent = False
+    now_ts = now_ts if now_ts is not None else int(time.time())
     try:
-        now_ts = now_ts if now_ts is not None else int(time.time())
         profile = http.profile
         modes2 = (
             build_modes_responded2(modes, profile.mask_modes2(supported_modes2 or 0))
@@ -526,16 +529,6 @@ async def post_default_response(
             else DercontrolType2(value=b"\x00\x00\x00\x00"),
         )
         await http.post(path, response)
-        tracker.mark_sent(mrid, code, lfdi, now_ts)
-        sent = True
-        tracker.notify(mrid, code, lfdi, now_ts)
-        logger.info(
-            "Default response posted: mrid=%s lfdi=%s %s -> %s",
-            mrid.hex()[:8],
-            lfdi.hex()[:8].upper(),
-            code.name,
-            path,
-        )
     except Exception as exc:
         logger.warning(
             "Failed to post default response mrid=%s code=%s",
@@ -543,14 +536,18 @@ async def post_default_response(
             code.name,
             exc_info=True,
         )
-        tracker.notify(
-            mrid, code, lfdi, int(time.time()) if now_ts is None else now_ts, error=str(exc)
-        )
-    finally:
-        # Given back on any exit that did not post, including cancellation, so
-        # a later pass can answer the removal.
-        if not sent:
-            tracker.release(mrid, code, lfdi)
+        tracker.notify(mrid, code, lfdi, now_ts, error=str(exc))
+        return False
+    tracker.mark_sent(mrid, code, lfdi, now_ts)
+    tracker.notify(mrid, code, lfdi, now_ts)
+    logger.info(
+        "Default response posted: mrid=%s lfdi=%s %s -> %s",
+        mrid.hex()[:8],
+        lfdi.hex()[:8].upper(),
+        code.name,
+        path,
+    )
+    return True
 
 
 async def post_price_response(

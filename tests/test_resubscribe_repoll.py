@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from py20305.client.csip_client import CsipClient
+from py20305.client.errors import Sep2ProtocolError
 from py20305.models.sep.sep import Notification
 from py20305.subscription.manager import SubscriptionManager
 
@@ -89,7 +90,7 @@ class TestStatusOneCancellation:
         with patch.object(client, "_do_poll_fsa", new_callable=AsyncMock) as poll_fsa:
             await client._handle_notification(_cancelled("/edev/1/fsa"))
 
-        poll_fsa.assert_awaited_once()
+        poll_fsa.assert_awaited_once_with(refresh_all=True)
 
     @pytest.mark.asyncio
     async def test_an_untracked_cancelled_subscription_reads_nothing(self) -> None:
@@ -124,7 +125,7 @@ class TestRecoveredConnection:
 
         rediscover.assert_not_awaited()
         targeted.assert_awaited_once_with("/derp/1/dderc")
-        poll_fsa.assert_awaited_once()
+        poll_fsa.assert_awaited_once_with(refresh_all=True)
 
     @pytest.mark.asyncio
     async def test_a_program_list_subscription_reads_every_program(self) -> None:
@@ -160,11 +161,24 @@ class TestRecoveredConnection:
         assert client._poll_failure_count == 0
 
 
+def _real_manager(renewal_method: str = "post") -> tuple[SubscriptionManager, AsyncMock]:
+    http = AsyncMock()
+    counter = iter(range(1, 1000))
+    http.post = AsyncMock(side_effect=lambda _href, _sub: f"/edev/1/sub/{next(counter)}")
+    http.put = AsyncMock(return_value=None)
+    manager = SubscriptionManager(
+        client=http,
+        notification_uri="https://client.example/notify",
+        renewal_method=renewal_method,  # type: ignore[arg-type]
+    )
+    return manager, http
+
+
 class TestReestablishedSubscription:
     @pytest.mark.asyncio
     async def test_a_first_subscription_is_not_read_again(self) -> None:
-        manager = _FakeManager()
-        client = _client_with(manager)
+        manager, _http = _real_manager()
+        client = CsipClient("https://example.com", subscription_manager=manager)
         with (
             patch.object(client, "_find_agg_sub_href", return_value="/edev/1/sub"),
             patch.object(
@@ -176,13 +190,12 @@ class TestReestablishedSubscription:
         ):
             await client._auto_subscribe()
 
-        assert manager.subscribe_calls == ["/derp/1/derc"]
         targeted.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_lost_subscription_made_again_is_read_at_once(self) -> None:
-        manager = _FakeManager()
-        client = _client_with(manager)
+        manager, _http = _real_manager()
+        client = CsipClient("https://example.com", subscription_manager=manager)
         with (
             patch.object(client, "_find_agg_sub_href", return_value="/edev/1/sub"),
             patch.object(
@@ -195,15 +208,40 @@ class TestReestablishedSubscription:
             ) as targeted,
         ):
             await client._auto_subscribe()
-            manager.lose("/derp/1/derc")
+            (held,) = manager.active_subscriptions
+            manager.mark_cancelled(held.subscription_uri)
+            await client._auto_subscribe()
+
+        targeted.assert_awaited_once_with("/derp/1/derc")
+
+    @pytest.mark.asyncio
+    async def test_a_subscription_whose_record_was_removed_is_read_when_made_again(
+        self,
+    ) -> None:
+        manager, _http = _real_manager()
+        client = CsipClient("https://example.com", subscription_manager=manager)
+        with (
+            patch.object(client, "_find_agg_sub_href", return_value="/edev/1/sub"),
+            patch.object(
+                client,
+                "_compute_desired_subscriptions",
+                return_value={("/derp/1/derc", "DERControlList")},
+            ),
+            patch.object(
+                client, "_do_poll_derp_targeted", new_callable=AsyncMock, return_value=True
+            ) as targeted,
+        ):
+            await client._auto_subscribe()
+            (held,) = manager.active_subscriptions
+            manager._forget_subscription(held.subscription_uri)
             await client._auto_subscribe()
 
         targeted.assert_awaited_once_with("/derp/1/derc")
 
     @pytest.mark.asyncio
     async def test_a_subscription_still_held_is_not_read_again(self) -> None:
-        manager = _FakeManager()
-        client = _client_with(manager)
+        manager, _http = _real_manager()
+        client = CsipClient("https://example.com", subscription_manager=manager)
         with (
             patch.object(client, "_find_agg_sub_href", return_value="/edev/1/sub"),
             patch.object(
@@ -219,6 +257,67 @@ class TestReestablishedSubscription:
         targeted.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_a_put_renewal_the_server_no_longer_knows_is_reported(self) -> None:
+        manager, http = _real_manager("put")
+        reported: list[list[tuple[str, str]]] = []
+
+        async def on_reestablished(resources: list[tuple[str, str]]) -> None:
+            reported.append(resources)
+
+        manager.on_reestablished = on_reestablished
+        state = await manager.subscribe("/edev/1/sub", "/derp/1/derc", "DERControlList")
+        assert state is not None
+        await manager.report_reestablished()
+        assert reported == []
+
+        http.put = AsyncMock(side_effect=Sep2ProtocolError("gone", status_code=404))
+        assert await manager.renew(state.subscription_uri)
+
+        assert reported == [[("/derp/1/derc", "DERControlList")]]
+
+    @pytest.mark.asyncio
+    async def test_a_routine_put_renewal_is_not_reported(self) -> None:
+        manager, _http = _real_manager("put")
+        reported: list[list[tuple[str, str]]] = []
+
+        async def on_reestablished(resources: list[tuple[str, str]]) -> None:
+            reported.append(resources)
+
+        manager.on_reestablished = on_reestablished
+        state = await manager.subscribe("/edev/1/sub", "/derp/1/derc", "DERControlList")
+        assert state is not None
+        assert await manager.renew(state.subscription_uri)
+
+        assert reported == []
+
+    @pytest.mark.asyncio
+    async def test_the_reconcile_poll_reads_what_it_made_again(self) -> None:
+        manager, _http = _real_manager()
+        client = CsipClient("https://example.com", subscription_manager=manager)
+        await manager.subscribe("/edev/1/sub", "/derp/1/derc", "DERControlList")
+        # A second subscription stays active, so the reconcile poll runs.
+        await manager.subscribe("/edev/1/sub", "/edev", "EndDeviceList")
+        control_list = next(
+            s for s in manager.active_subscriptions if s.subscribed_resource == "/derp/1/derc"
+        )
+        manager.mark_cancelled(control_list.subscription_uri)
+
+        async def reconcile(_href: str) -> None:
+            # The server's list lacks the subscription, so reconciliation makes it again.
+            await manager.subscribe("/edev/1/sub", "/derp/1/derc", "DERControlList")
+
+        with (
+            patch.object(client, "_find_agg_sub_href", return_value="/edev/1/sub"),
+            patch.object(manager, "reconcile_with_server", side_effect=reconcile),
+            patch.object(
+                client, "_do_poll_derp_targeted", new_callable=AsyncMock, return_value=True
+            ) as targeted,
+        ):
+            await client._poll_sub_reconcile()
+
+        targeted.assert_awaited_once_with("/derp/1/derc")
+
+    @pytest.mark.asyncio
     async def test_nothing_is_read_while_a_rediscovery_runs(self) -> None:
         client = _client_with(_FakeManager())
         with patch.object(client, "_do_poll_fsa", new_callable=AsyncMock) as poll_fsa:
@@ -226,3 +325,35 @@ class TestReestablishedSubscription:
                 await client._repoll_resources([("/edev/1/fsa", "FSAList")], "a test")
 
         poll_fsa.assert_not_awaited()
+
+
+class TestForcedFsaRefresh:
+    @pytest.mark.asyncio
+    async def test_a_read_after_a_gap_includes_the_subscribed_fsa_lists(self) -> None:
+        client = _client_with(_FakeManager())
+        with (
+            patch.object(client, "_subscribed_fsa_hrefs", return_value={"/edev/1/fsa"}),
+            patch(
+                "py20305.client.csip_client.refresh_function_set_assignments",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as refresh,
+        ):
+            await client._repoll_resources([("/edev/1/fsa", "FSAList")], "a test")
+
+        assert refresh.await_args.kwargs["skip_hrefs"] is None
+
+    @pytest.mark.asyncio
+    async def test_the_scheduled_poll_still_skips_the_subscribed_fsa_lists(self) -> None:
+        client = _client_with(_FakeManager())
+        with (
+            patch.object(client, "_subscribed_fsa_hrefs", return_value={"/edev/1/fsa"}),
+            patch(
+                "py20305.client.csip_client.refresh_function_set_assignments",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as refresh,
+        ):
+            await client._do_poll_fsa()
+
+        assert refresh.await_args.kwargs["skip_hrefs"] == {"/edev/1/fsa"}

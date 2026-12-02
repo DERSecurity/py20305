@@ -163,7 +163,9 @@ rather than waiting for the next scheduled poll (IEEE 2030.5-2023 §8.9.3.4 f an
 g). That covers three cases:
 
 - the server cancels a subscription with status 1;
-- the client creates a subscription again for a resource it held one for;
+- the client creates a subscription again for a resource it held one for,
+  whether at a rediscovery, in the SubscriptionList reconciliation, or because a
+  PUT renewal found the server no longer holds it;
 - the server answers again after a short loss of contact, when the client reads
   every subscribed resource.
 

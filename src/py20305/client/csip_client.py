@@ -323,6 +323,8 @@ class CsipClient:
         #: _arm_tariff_timer().
         self._tariff_timer: asyncio.Task[None] | None = None
         self._subscription_manager = subscription_manager
+        if subscription_manager is not None:
+            subscription_manager.on_reestablished = self._on_subscriptions_reestablished
         self._notification_server = notification_server
         self._on_structural_change = on_structural_change
         self._on_rediscovered: Callable[[], Awaitable[None]] | None = None
@@ -353,10 +355,6 @@ class CsipClient:
         #: emit a WARNING ~96 times/day. Reset to False once a link is discovered so a
         #: subsequent server-side fix is also logged (and a regression re-warns).
         self._no_sub_link_warned = False
-        #: Resources this client has held a subscription to. A new subscription
-        #: to one of them re-establishes a lost one, and the resource is read
-        #: again for what changed while it was missing.
-        self._subscribed_before: set[str] = set()
 
     @property
     def device_filter(self) -> DeviceFilter | None:
@@ -454,6 +452,7 @@ class CsipClient:
         """
         if not self._own_end_device:
             manager.maintains_set = False
+        manager.on_reestablished = self._on_subscriptions_reestablished
         self._subscription_manager = manager
         if notification_server is not None:
             self._notification_server = notification_server
@@ -857,6 +856,8 @@ class CsipClient:
         if not self._subscription_manager.active_subscriptions:
             return  # nothing to reconcile
         await self._subscription_manager.reconcile_with_server(agg_sub_href)
+        # Reconciliation re-creates a subscription the server dropped.
+        await self._subscription_manager.report_reestablished()
 
     async def _connectivity_probe(self) -> None:
         """Cheap liveness GET, but only when the connection isn't confirmed alive.
@@ -1369,7 +1370,8 @@ class CsipClient:
             s.subscribed_resource for s in mgr.active_subscriptions if s.resource_type == "FSAList"
         }
 
-    async def _do_poll_fsa(self) -> None:
+    async def _do_poll_fsa(self, *, refresh_all: bool = False) -> None:
+        """Refresh the FSA lists; ``refresh_all`` reads the subscribed ones too."""
         logger.debug(
             "Polling fsa: refreshing FSA lists for %d end devices", len(self._state.end_devices)
         )
@@ -1377,12 +1379,14 @@ class CsipClient:
         # polled while its still-subscribed siblings are not. The poll is
         # suppressed only when every FSA list is subscribed, so a run of it then
         # is the backstop poll, which refreshes them all: skipping them would
-        # fetch nothing and miss what a dropped notification carried.
+        # fetch nothing and miss what a dropped notification carried. A read
+        # after a subscription gap refreshes them all too, since the list being
+        # recovered is a subscribed one.
         backstop = "fsa" in self._scheduler.suppressed_keys
         removed_programs = await refresh_function_set_assignments(
             self._http,
             self._state,
-            skip_hrefs=None if backstop else self._subscribed_fsa_hrefs(),
+            skip_hrefs=None if backstop or refresh_all else self._subscribed_fsa_hrefs(),
         )
 
         # Gap 3: cancel events from removed FSA programs (IEEE 8.8.3)
@@ -1849,26 +1853,22 @@ class CsipClient:
             )
             self._no_sub_link_warned = False
 
-        active_before = {s.subscribed_resource for s in mgr.active_subscriptions}
-        # Adopted and restored subscriptions count as held too.
-        self._subscribed_before |= active_before
-        resubscribed: list[tuple[str, str]] = []
         for resource, rtype in self._compute_desired_subscriptions():
             if mgr.resubscribe_suppressed(resource):
                 # Server cancelled this resource's subscription (status=1); honour
                 # it (poll-only) instead of re-subscribing. Cleared on rediscovery.
                 continue
-            state = await mgr.subscribe(agg_sub_href, resource, rtype)
-            if state is None or resource in active_before:
-                continue
-            if resource in self._subscribed_before:
-                resubscribed.append((resource, rtype))
-            self._subscribed_before.add(resource)
-        if resubscribed:
-            # IEEE 2030.5-2023 §8.9.3.4 g): no notification covers a change made
-            # while the subscription was missing, so read each resource whose
-            # subscription was just re-established.
-            await self._repoll_resources(resubscribed, "a re-established subscription")
+            await mgr.subscribe(agg_sub_href, resource, rtype)
+        # Reads the resources whose subscription replaced a lost one.
+        await mgr.report_reestablished()
+
+    async def _on_subscriptions_reestablished(self, resources: list[tuple[str, str]]) -> None:
+        """Read each resource whose subscription was just re-established.
+
+        IEEE 2030.5-2023 §8.9.3.4 g): no notification covers a change made while
+        the subscription was missing.
+        """
+        await self._repoll_resources(resources, "a re-established subscription")
 
     async def _repoll_resources(self, resources: list[tuple[str, str]], reason: str) -> None:
         """Read each ``(resource, resource type)`` now and act on what it holds.
@@ -1886,7 +1886,7 @@ class CsipClient:
         if "EndDeviceList" in kinds:
             polls.append(self._do_poll_edev)
         if "FSAList" in kinds:
-            polls.append(self._do_poll_fsa)
+            polls.append(partial(self._do_poll_fsa, refresh_all=True))
         if "DERProgramList" in kinds:
             # The full program poll also reads every DERControlList and default.
             polls.append(self._do_poll_derp)

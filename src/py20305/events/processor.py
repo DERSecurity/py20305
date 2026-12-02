@@ -14,7 +14,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Iterator, Sequence
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from enum import Enum
 from functools import cache, partial
 from typing import Any
@@ -56,6 +56,7 @@ from py20305.models.csipaus.elements import DOE_LIMIT_NAMES, doe_element_name, d
 from py20305.models.sep.sep import (
     DefaultDercontrol,
     Dercontrol1,
+    Dercurve1,
     RespondableSubscribableIdentifiedObject,
 )
 
@@ -205,6 +206,45 @@ def _record_response(
     )
 
 
+@dataclass
+class _DefaultRemoval:
+    """Values removed from a DefaultDERControl that were executing on one device."""
+
+    #: The default the values were removed from, as last read with them.
+    default: DefaultDercontrol
+    modes: frozenset[str]
+    #: The fallback writes and withdrawals went through.
+    dispatched: bool = False
+    #: Nothing more is owed to the server: the status 6 response was posted,
+    #: or none was asked for.
+    answered: bool = False
+    #: A response POST is in flight, so a concurrent pass does not send it twice.
+    answering: bool = False
+
+
+@dataclass
+class _FallbackWrite:
+    """A lower-priority default sent for the modes a removal freed."""
+
+    program_href: str
+    primacy: int
+    curves: list[Dercurve1]
+    default: DefaultDercontrol
+    modes: frozenset[str]
+    content: bytes
+
+
+@dataclass
+class _RemovalPlan:
+    """What one device is sent for its pending removals."""
+
+    dev_href: str
+    lfdi: bytes
+    removals: list[_DefaultRemoval]
+    applies: list[_FallbackWrite] = field(default_factory=list)
+    withdraw: frozenset[str] = frozenset()
+
+
 class EventProcessor:
     """Orchestrates DERControl event processing.
 
@@ -295,6 +335,9 @@ class EventProcessor:
         #: Each program's DefaultDERControl as the last pass saw it, so the next
         #: pass can find the values the server removed from it.
         self._last_defaults: dict[str, DefaultDercontrol | None] = {}
+        #: Removed default values not yet released and answered, by
+        #: (program href, device href).
+        self._pending_removals: dict[tuple[str, str], list[_DefaultRemoval]] = {}
         self._timer_mgr = EventTimerManager(shutdown)
         self._mode_tracker = ActiveModeTracker()
         self._closed = False
@@ -662,6 +705,8 @@ class EventProcessor:
         # bounded by live program count.
         self._relay_snapshots.pop(("default_baseline", program_href), None)
         self._last_defaults.pop(program_href, None)
+        for key in [key for key in self._pending_removals if key[0] == program_href]:
+            del self._pending_removals[key]
         for mrid, program in list(self._audit_unstored_seen.items()):
             if program == program_href:
                 del self._audit_unstored_seen[mrid]
@@ -3101,118 +3146,207 @@ class EventProcessor:
         asks for it.
 
         A default the server no longer serves (404, 204 or no link) counts as
-        every value removed. A default that could not be read is kept as it was
-        by discovery, so a transient failure removes nothing.
+        every value removed. A default whose read failed is marked unread by
+        discovery and removes nothing. A removal stays pending for its device
+        until its writes and its response have gone through, so a failed write
+        or POST is tried again on the next pass.
         """
         derp_state = self._state.der_programs.get(program_href)
-        if derp_state is None:
-            return
-        if derp_state.default_dercontrol_unread:
-            # The read failed, so nothing is known to be removed. The default
-            # from before is kept for the next comparison.
+        if derp_state is None or derp_state.default_dercontrol_unread:
+            # Unread: nothing is known to be removed, and the default from
+            # before is kept for the next comparison.
             return
         current = derp_state.default_dercontrol
-        previous = self._last_defaults.get(program_href)
-        self._last_defaults[program_href] = current
-        if previous is None:
-            return
-        removed = get_active_mode_names(previous.dercontrol_base) - (
+        carried_now = (
             get_active_mode_names(current.dercontrol_base) if current is not None else frozenset()
         )
-        if not removed:
-            return
+        previous = self._last_defaults.get(program_href)
+        self._last_defaults[program_href] = current
+        if previous is not None:
+            removed = get_active_mode_names(previous.dercontrol_base) - carried_now
+            if removed:
+                self._record_default_removals(program_href, previous, current, removed)
+        await self._settle_default_removals(program_href, carried_now)
 
+    def _record_default_removals(
+        self,
+        program_href: str,
+        previous: DefaultDercontrol,
+        current: DefaultDercontrol | None,
+        removed: frozenset[str],
+    ) -> None:
+        """Queue, per device, the removed values that were executing there."""
         active_events = [r for r in self._store.by_state(EventState.ACTIVE) if not r.opted_out]
-        local_lfdis = self._group_local_lfdis(program_href)
-        cause = previous.m_rid.value
-        applies: list[tuple[str, bytes, DerProgramState, DefaultDercontrol, frozenset[str]]] = []
-        withdrawals: list[tuple[str, frozenset[str]]] = []
-        answered: list[tuple[bytes, frozenset[str]]] = []
         for dev_href in self._unique_devices(program_href):
             lfdi = self._get_device_lfdi(dev_href)
             if lfdi is None:
                 continue
+            # The program's record of what its default wrote must not keep the
+            # removed modes, or it would hold back a lower-priority default and
+            # the same default when it returns.
+            if current is None:
+                self._dderc_tracker.forget(lfdi, program_href)
+            else:
+                self._dderc_tracker.forget_modes(lfdi, program_href, removed)
             held = self._modes_running_in(self._reach_of(program_href, [dev_href]), active_events)
             executing = removed - held - self._modes_of_higher_defaults(dev_href, program_href)
             if not executing:
                 continue
             logger.info(
                 "DefaultDERControl %s of %s no longer carries %s; releasing them on %s",
-                cause.hex()[:8],
+                previous.m_rid.value.hex()[:8],
                 program_href,
                 sorted(executing),
                 dev_href,
             )
-            answered.append((lfdi, executing))
+            self._pending_removals.setdefault((program_href, dev_href), []).append(
+                _DefaultRemoval(default=previous, modes=frozenset(executing))
+            )
+
+    async def _settle_default_removals(
+        self, program_href: str, carried_now: frozenset[str]
+    ) -> None:
+        """Apply and answer the pending removals of ``program_href``'s default."""
+        keys = [key for key in self._pending_removals if key[0] == program_href]
+        if not keys:
+            return
+        active_events = [r for r in self._store.by_state(EventState.ACTIVE) if not r.opted_out]
+        local_lfdis = self._group_local_lfdis(program_href)
+        devices = set(self._unique_devices(program_href))
+        plans: list[_RemovalPlan] = []
+        for key in keys:
+            dev_href = key[1]
+            lfdi = self._get_device_lfdi(dev_href)
+            if lfdi is None or dev_href not in devices:
+                # The device left the program; its release is handled there.
+                del self._pending_removals[key]
+                continue
+            todo = [r for r in self._pending_removals[key] if not r.dispatched]
+            if not todo:
+                continue
+            held = self._modes_running_in(self._reach_of(program_href, [dev_href]), active_events)
+            # A mode the default names again is written by it, and a mode an
+            # event now holds is released when that event ends.
+            modes = frozenset().union(*(r.modes for r in todo)) - carried_now - held
+            if not modes:
+                for removal in todo:
+                    removal.dispatched = True
+                continue
+            plan = _RemovalPlan(dev_href=dev_href, lfdi=lfdi, removals=todo)
             covered: set[str] = set()
             for program, supplied in self._default_modes_by_program(dev_href):
-                taken = supplied & executing
-                if not taken or program.default_dercontrol is None:
-                    continue
+                taken = supplied & modes
                 default = program.default_dercontrol
+                if not taken or default is None:
+                    continue
                 carried = get_active_mode_names(default.dercontrol_base)
-                effective = self._default_without(default, carried - taken, settings=True)
-                applies.append((dev_href, lfdi, program, effective, frozenset(taken)))
+                # Captured now, before any await: a refresh during dispatch can
+                # replace the program's default, and the record must describe
+                # what was sent.
+                plan.applies.append(
+                    _FallbackWrite(
+                        program_href=program.href,
+                        primacy=program.primacy,
+                        curves=list(program.der_curves),
+                        default=self._default_without(default, carried - taken, settings=True),
+                        modes=frozenset(taken),
+                        content=_default_content(default),
+                    )
+                )
                 covered |= taken
-            uncovered = executing - covered
-            if uncovered:
-                withdrawals.append((dev_href, frozenset(uncovered)))
+            plan.withdraw = modes - frozenset(covered)
+            plans.append(plan)
 
+        outcomes = await asyncio.gather(
+            *(self._dispatch_removal_plan(plan, local_lfdis) for plan in plans)
+        )
+        for plan, failure in zip(plans, outcomes, strict=True):
+            if failure is not None:
+                logger.warning(
+                    "Releasing values removed from a DefaultDERControl on %s failed, "
+                    "trying again on the next pass: %s",
+                    plan.dev_href,
+                    failure,
+                )
+                continue
+            for removal in plan.removals:
+                removal.dispatched = True
+            for write in plan.applies:
+                self._dderc_tracker.record_application(
+                    plan.lfdi,
+                    write.program_href,
+                    write.default.m_rid.value,
+                    write.primacy,
+                    write.modes,
+                    write.content,
+                )
+
+        for key in keys:
+            removals = self._pending_removals.get(key)
+            if not removals:
+                continue
+            lfdi = self._get_device_lfdi(key[1])
+            if lfdi is None:
+                continue
+            for removal in removals:
+                if not removal.dispatched or removal.answered or removal.answering:
+                    continue
+                removal.answering = True
+                try:
+                    removal.answered = await post_default_response(
+                        self._http,
+                        removal.default,
+                        ResponseCode.CANCELLED,
+                        lfdi,
+                        self._response_tracker,
+                        modes=self._default_without(
+                            removal.default,
+                            get_active_mode_names(removal.default.dercontrol_base) - removal.modes,
+                        ).dercontrol_base,
+                        now_ts=int(self._timebase.now()),
+                        supported_modes2=await self._supported_modes2(lfdi),
+                    )
+                finally:
+                    removal.answering = False
+            left = [r for r in removals if not (r.dispatched and r.answered)]
+            if left:
+                self._pending_removals[key] = left
+            else:
+                self._pending_removals.pop(key, None)
+
+    async def _dispatch_removal_plan(
+        self, plan: _RemovalPlan, local_lfdis: list[str] | None
+    ) -> BaseException | None:
+        """Send one device's fallback defaults and withdrawals; return the first failure."""
         coros: list[Coroutine[Any, Any, None]] = []
-        for dev_href, _lfdi, program, effective, _taken in applies:
+        for write in plan.applies:
+            cause = write.default.m_rid.value
             if local_lfdis is not None:
                 coros.extend(
                     self._dispatcher.apply_default_control_by_lfdi(
-                        local, effective, program.der_curves, cause_mrid=cause
+                        local, write.default, write.curves, cause_mrid=cause
                     )
                     for local in dict.fromkeys(local_lfdis)
                 )
             else:
                 coros.append(
                     self._dispatcher.apply_default_control(
-                        dev_href, effective, program.der_curves, cause_mrid=cause
+                        plan.dev_href, write.default, write.curves, cause_mrid=cause
                     )
                 )
-        for dev_href, modes in withdrawals:
+        if plan.withdraw:
+            cause = plan.removals[0].default.m_rid.value
             if local_lfdis is not None:
                 coros.extend(
-                    self._dispatcher.disable_modes_by_lfdi(local, modes, cause_mrid=cause)
+                    self._dispatcher.disable_modes_by_lfdi(local, plan.withdraw, cause_mrid=cause)
                     for local in dict.fromkeys(local_lfdis)
                 )
             else:
-                coros.append(self._dispatcher.disable_modes(dev_href, modes, cause_mrid=cause))
-        results = await asyncio.gather(*coros, return_exceptions=True)
-        for failure in (r for r in results if isinstance(r, Exception)):
-            logger.warning(
-                "Releasing values removed from DefaultDERControl %s failed: %s",
-                cause.hex()[:8],
-                failure,
-            )
-        if not any(isinstance(r, Exception) for r in results):
-            for _dev_href, lfdi, program, effective, taken in applies:
-                assert program.default_dercontrol is not None
-                self._dderc_tracker.record_application(
-                    lfdi,
-                    program.href,
-                    effective.m_rid.value,
-                    program.primacy,
-                    taken,
-                    _default_content(program.default_dercontrol),
+                coros.append(
+                    self._dispatcher.disable_modes(plan.dev_href, plan.withdraw, cause_mrid=cause)
                 )
-
-        for lfdi, modes in answered:
-            await post_default_response(
-                self._http,
-                previous,
-                ResponseCode.CANCELLED,
-                lfdi,
-                self._response_tracker,
-                modes=self._default_without(
-                    previous, get_active_mode_names(previous.dercontrol_base) - modes
-                ).dercontrol_base,
-                now_ts=int(self._timebase.now()),
-                supported_modes2=await self._supported_modes2(lfdi),
-            )
+        results = await asyncio.gather(*coros, return_exceptions=True)
+        return next((r for r in results if isinstance(r, BaseException)), None)
 
     def _modes_of_higher_defaults(self, dev_href: str, program_href: str) -> frozenset[str]:
         """Return the modes named by defaults that outrank ``program_href``'s on a device.

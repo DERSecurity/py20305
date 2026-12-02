@@ -416,6 +416,134 @@ class TestRemovedDefaultValue:
         assert _responses(http) == []
 
 
+class _FailsOnce(_Recorder):
+    """Fail the first withdrawal of fixed W, then accept every call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed = False
+
+    async def update_op_mod_fixed_w(self, params):
+        if params == {"enabled": False} and not self.failed:
+            self.failed = True
+            raise RuntimeError("device busy")
+        await super().update_op_mod_fixed_w(params)
+
+
+class TestRemovalIsSettled:
+    @pytest.mark.asyncio
+    async def test_a_failed_withdrawal_is_tried_again_on_the_next_pass(self) -> None:
+        connector = _FailsOnce()
+        http = _http()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(
+                DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500)),
+                response_required=b"\x02",
+                reply_to="/rsps/1/rsp",
+            ),
+            [],
+        )
+        processor = _processor(_state(program), connector, http)
+
+        await processor.process_controls("/derp/1")
+        program.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        assert connector.failed
+        assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 2500}
+        assert _responses(http) == []
+
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert connector.of("fixed_w")[-1] == {"enabled": False}
+        assert [r.status for r in _responses(http)] == [ResponseCode.CANCELLED.value]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_response_is_posted_on_the_next_pass(self) -> None:
+        connector = _Recorder()
+        http = _http()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(
+                DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500)),
+                response_required=b"\x02",
+                reply_to="/rsps/1/rsp",
+            ),
+            [],
+        )
+        processor = _processor(_state(program), connector, http)
+
+        await processor.process_controls("/derp/1")
+        program.default_dercontrol = None
+        http.post = AsyncMock(side_effect=RuntimeError("server busy"))
+        await processor.process_controls("/derp/1")
+        http.post = AsyncMock(return_value=None)
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert [r.status for r in _responses(http)] == [ResponseCode.CANCELLED.value]
+
+    @pytest.mark.asyncio
+    async def test_each_removal_from_one_default_is_answered(self) -> None:
+        connector = _Recorder()
+        http = _http()
+
+        def default(base: DercontrolBase) -> DefaultDercontrol:
+            return _default(base, response_required=b"\x02", reply_to="/rsps/1/rsp")
+
+        program = _program(
+            "/derp/1",
+            0,
+            default(
+                DercontrolBase(
+                    op_mod_fixed_w=SignedPerCentControlType(value=2500),
+                    op_mod_max_lim_w=PerCentControlType(value=8000),
+                )
+            ),
+            [],
+        )
+        processor = _processor(_state(program), connector, http)
+
+        await processor.process_controls("/derp/1")
+        program.default_dercontrol = default(
+            DercontrolBase(op_mod_max_lim_w=PerCentControlType(value=8000))
+        )
+        await processor.process_controls("/derp/1")
+        program.default_dercontrol = default(DercontrolBase())
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        responses = _responses(http)
+        assert [r.status for r in responses] == [ResponseCode.CANCELLED.value] * 2
+        assert responses[0].modes_responded != responses[1].modes_responded
+
+
+class TestRemovedDefaultOwnership:
+    @pytest.mark.asyncio
+    async def test_a_default_that_returns_unchanged_is_applied_again(self) -> None:
+        connector = _Recorder()
+
+        def default() -> DefaultDercontrol:
+            return _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500)))
+
+        program = _program("/derp/1", 0, default(), [])
+        processor = _processor(_state(program), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        program.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        assert connector.of("fixed_w")[-1] == {"enabled": False}
+
+        program.default_dercontrol = default()
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 2500}
+
+
 class TestDefaultReadFailure:
     @pytest.mark.asyncio
     async def test_discovery_marks_a_default_that_did_not_parse(self) -> None:
@@ -437,6 +565,33 @@ class TestDefaultReadFailure:
 
         assert state.default_dercontrol is None
         assert state.default_dercontrol_unread is True
+
+    @pytest.mark.asyncio
+    async def test_an_older_failed_read_does_not_mark_a_newer_read_unread(self) -> None:
+        from py20305.client.discovery import refresh_der_controls_for_program
+        from py20305.client.errors import Sep2PayloadError, Sep2ProtocolError
+        from py20305.models.sep.sep import DefaultDercontrolLink
+
+        def get(href, model):
+            if model is DefaultDercontrol:
+                raise Sep2PayloadError("bad xml", path=href, body_length=9)
+            raise Sep2ProtocolError("absent", status_code=404)
+
+        client = AsyncMock()
+        client.get = AsyncMock(side_effect=get)
+        program = _program("/derp/1", 0, None, [])
+        program.program = Derprogram1(
+            m_rid=MRidtype(value=b"\x10" * 16),
+            primacy=PrimacyType(value=0),
+            default_dercontrol_link=DefaultDercontrolLink(href="/derp/1/dderc"),
+        )
+        # A read that started later has already landed.
+        program.read_tickets["default_dercontrol"] = 10**12
+        state = _state(program)
+
+        await refresh_der_controls_for_program(client, state, "/derp/1")
+
+        assert program.default_dercontrol_unread is False
 
     @pytest.mark.asyncio
     async def test_discovery_leaves_an_absent_default_read(self) -> None:

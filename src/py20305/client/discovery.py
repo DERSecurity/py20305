@@ -1035,14 +1035,16 @@ async def refresh_der_controls(client: Sep2Client, state: DiscoveredState) -> No
                     raise
             except Sep2PayloadError as exc:
                 logger.warning("Skipping DDERC refresh at %s: %s", dderc_href, exc)
-                derp_state.default_dercontrol_unread = True
+                if _read_lands(derp_state, "default_dercontrol", ticket):
+                    derp_state.default_dercontrol_unread = True
             except Exception:
                 logger.warning(
                     "Failed to parse DDERC at %s during refresh, skipping",
                     dderc_href,
                     exc_info=True,
                 )
-                derp_state.default_dercontrol_unread = True
+                if _read_lands(derp_state, "default_dercontrol", ticket):
+                    derp_state.default_dercontrol_unread = True
         elif _read_lands(derp_state, "default_dercontrol", ticket):
             # Server removed the DefaultDERControl link — clear cached value
             derp_state.default_dercontrol = None
@@ -1140,7 +1142,8 @@ async def refresh_der_controls_for_program(
             if strict:
                 raise
             logger.warning("Skipping DDERC targeted refresh at %s: %s", dderc_href, exc)
-            derp_state.default_dercontrol_unread = True
+            if _read_lands(derp_state, "default_dercontrol", ticket):
+                derp_state.default_dercontrol_unread = True
         except Exception:
             if strict:
                 raise
@@ -1149,7 +1152,8 @@ async def refresh_der_controls_for_program(
                 dderc_href,
                 exc_info=True,
             )
-            derp_state.default_dercontrol_unread = True
+            if _read_lands(derp_state, "default_dercontrol", ticket):
+                derp_state.default_dercontrol_unread = True
     elif _read_lands(derp_state, "default_dercontrol", ticket):
         derp_state.default_dercontrol = None
         derp_state.default_dercontrol_unread = False
