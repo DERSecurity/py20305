@@ -109,7 +109,14 @@ in the `Fuzz` workflow on each push to `main` that changes the package, the
 targets or their build, and on demand. The targets share the fuzzing time the
 workflow sets in `fuzz-seconds`. The corpus a run grows is kept as a workflow
 artifact and seeds the next run. A failing input fails the run and is uploaded
-as an artifact. The workflow does not run on pull requests.
+as an artifact. The workflow does not fuzz on pull requests. A pull request that
+changes `fuzz/`, `.clusterfuzzlite/` or the workflow runs its `build` job, which
+compiles every target without running it, so a broken build fails the pull
+request instead of `main`.
+
+The build image in `.clusterfuzzlite/Dockerfile` is pinned by digest, so every
+build uses the same base image. Dependabot opens a pull request when the
+image's `latest` tag moves.
 
 ### Running a target locally
 
