@@ -98,10 +98,29 @@ class SunSpecConnector(BaseConnector):
         values = await self._core.fetch_nameplate()
         # The core read model 702 for the ratings, so the model holds them.
         models = self._core._target.models
-        return convert.nameplate(values, models[702][0] if models.get(702) else None)
+        out = convert.nameplate(values, models[702][0] if models.get(702) else None)
+        return self._without_missing_trip_curves(out, "modesSupported")
 
     async def fetch_configuration(self) -> dict[str, Any]:
-        return convert.settings(await self._core.fetch_configuration())
+        out = convert.settings(await self._core.fetch_configuration())
+        return self._without_missing_trip_curves(out, "modesEnabled")
+
+    def _without_missing_trip_curves(self, values: dict[str, Any], key: str) -> dict[str, Any]:
+        """Clear the ride-through bits of ``values[key]`` for curves the device cannot take.
+
+        Model 702 ``CtrlModes`` states a trip function as a whole, but a device
+        can implement its must-trip curve and not its may-trip one, and a curve it
+        lacks is declined. The server is not offered that control.
+        """
+        modes = values.get(key)
+        if not isinstance(modes, int):
+            return values
+        supported = self._core.trip_curves_supported()
+        for element, curve in convert.TRIP_CURVE.items():
+            if curve not in supported:
+                modes &= ~(1 << convert.TRIP_MODE_BIT[element])
+        values[key] = modes
+        return values
 
     async def fetch_status(self) -> dict[str, Any]:
         status = convert.status(await self._core.fetch_status())

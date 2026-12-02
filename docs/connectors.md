@@ -63,8 +63,9 @@ What it reports:
   reported as the DERControlType bitmap of the controls the connector applies
   for each function (fixed power factor is both `opModFixedPFAbsorbW` and
   `opModFixedPFInjectW`, frequency-watt is `opModFreqDroop`, and each trip
-  function is its ride-through curves); functions with no such control,
-  dynamic reactive current and scheduling, set no bit. The
+  function is its ride-through curves, those the device implements in a
+  writable curve set); functions with no such control, dynamic reactive
+  current and scheduling, set no bit. The
   operating categories are reported as IEEE 2030.5 numbers them, from 1 with 0
   meaning not specified (`rtgNormalCategory` 1 is Category A, `rtgAbnormalCategory`
   1 is Category I), so SunSpec category A is 1, not 0.
@@ -131,7 +132,9 @@ set is adopted. The connector records the device's own curves and enable state
 before it first writes a model, writes a withdrawn curve back from them, and
 writes all of them back, with the enable state, once no control sets any curve
 of that model. A point that does not fit its register, or a curve with more
-points than the device holds, is refused before anything is written. IEEE
+points than the device holds, is refused before anything is written (status
+253); a level or duration that would encode to SunSpec's "not implemented" value
+counts as not fitting. IEEE
 2030.5 has no momentary-cessation control for frequency, so the frequency
 models' momentary-cessation curve is left as the device has it.
 

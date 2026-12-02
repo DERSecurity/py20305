@@ -12,9 +12,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from py20305.connectors.base import ConnectorValueError, ConnectorWriteError
+from py20305.connectors.base import ConnectorValueError
 from py20305.connectors.control_errors import ModeNotSupportedError
 from py20305.connectors.sunspec import _ieee2030_5 as convert
+from py20305.events.response import ResponseCode, response_code_for_dispatch_error
 
 # -- A fake SunSpec trip model -----------------------------------------------------
 
@@ -377,15 +378,64 @@ async def test_a_point_the_registers_cannot_hold_is_refused_before_any_write(
     assert hv_model.Ena.value == 0
 
 
-async def test_a_curve_longer_than_the_device_holds_is_refused_before_any_write() -> None:
+async def test_a_curve_longer_than_the_device_holds_is_refused_as_invalid() -> None:
     hv_model = _TripModel(708, npt=3)
     core = _core({708: hv_model})
 
-    with pytest.raises(ConnectorWriteError, match="holds only 3"):
+    with pytest.raises(ConnectorValueError, match="holds only 3") as refused:
         await _apply(core, convert.Controls(), "opModHVRTMustTrip", _HV_MUST_TRIP)
 
+    assert response_code_for_dispatch_error(refused.value) is ResponseCode.INVALID
     assert hv_model.Crv[1].writes == 0
     assert hv_model.Ena.value == 0
+
+
+async def test_a_refused_first_curve_does_not_record_the_devices_settings(hv_model) -> None:
+    """A later control reads the device's settings as they are then, not as they were."""
+    core = _core({708: hv_model})
+    controls = convert.Controls()
+    too_long = _curve([(i, 11000) for i in range(9)])
+    with pytest.raises(ConnectorValueError):
+        await _apply(core, controls, "opModHVRTMustTrip", too_long)
+    hv_model.set_active("MayTrip", [(117.0, 1.0)])
+
+    await _apply(core, controls, "opModHVRTMustTrip", _HV_MUST_TRIP)
+    await _apply(core, controls, "opModHVRTMustTrip", None)
+
+    assert hv_model.active("MayTrip") == [(117.0, 1.0)]
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        # 6553.5 % of nominal is 65535 at V_SF -1: SunSpec's "not implemented".
+        pytest.param([(16, 655350)], id="level-is-the-not-implemented-value"),
+        # 42949672.95 s is 4294967295 at Tms_SF -2.
+        pytest.param([(4294967295, 11000)], id="duration-is-the-not-implemented-value"),
+    ],
+)
+async def test_a_point_that_encodes_to_the_not_implemented_value_is_refused(
+    hv_model, points: list[tuple[int, int]]
+) -> None:
+    core = _core({708: hv_model})
+
+    with pytest.raises(ConnectorValueError):
+        await _apply(core, convert.Controls(), "opModHVRTMustTrip", _curve(points))
+
+    assert hv_model.Crv[1].writes == 0
+
+
+async def test_a_negative_value_smaller_than_the_register_resolution_is_refused(
+    hv_model,
+) -> None:
+    """-0.001 s rounds to 0 at Tms_SF -2, so the sign is checked before rounding."""
+    core = _core({708: hv_model})
+    curve = _curve([(-1, 110000)], multiplier=-3)
+
+    with pytest.raises(ConnectorValueError, match="duration"):
+        await _apply(core, convert.Controls(), "opModHVRTMustTrip", curve)
+
+    assert hv_model.Crv[1].writes == 0
 
 
 async def test_a_curve_the_device_does_not_implement_is_not_written() -> None:
@@ -439,3 +489,49 @@ async def test_a_declined_curve_is_not_carried_into_the_next_write_of_its_model(
 
     assert sent[0]["curves"]["MomCess"] is None
     assert sent[0]["curves"]["MustTrip"] is not None
+
+
+def _connector_over(models: dict[int, Any]) -> Any:
+    """Return a SunSpec connector whose core reads a device with ``models``."""
+    from py20305.connectors.sunspec.connector import SunSpecConnector
+
+    connector = object.__new__(SunSpecConnector)
+    connector._core = _core(models)
+    return connector
+
+
+# CtrlModes LV_TRIP and HV_TRIP: every voltage ride-through bit.
+_VOLTAGE_TRIP_BITS = sum(1 << bit for bit in range(12, 15)) | sum(1 << bit for bit in range(17, 20))
+
+
+def test_ride_through_bits_are_kept_for_curves_the_device_can_take() -> None:
+    connector = _connector_over({707: _TripModel(707), 708: _TripModel(708)})
+
+    values = connector._without_missing_trip_curves(
+        {"modesSupported": _VOLTAGE_TRIP_BITS}, "modesSupported"
+    )
+
+    assert values["modesSupported"] == _VOLTAGE_TRIP_BITS
+
+
+def test_ride_through_bits_are_cleared_for_curves_the_device_does_not_have() -> None:
+    connector = _connector_over({708: _TripModel(708, missing=("MayTrip",))})
+
+    values = connector._without_missing_trip_curves(
+        {"modesEnabled": _VOLTAGE_TRIP_BITS}, "modesEnabled"
+    )
+
+    # Only opModHVRTMomentaryCessation (13) and opModHVRTMustTrip (14) remain.
+    assert values["modesEnabled"] == (1 << 13) | (1 << 14)
+
+
+def test_ride_through_bits_are_cleared_when_the_curve_set_is_read_only() -> None:
+    hv_model = _TripModel(708)
+    hv_model.Crv[1].ReadOnly.value = 1
+    connector = _connector_over({708: hv_model})
+
+    values = connector._without_missing_trip_curves(
+        {"modesSupported": (1 << 14) | (1 << 20)}, "modesSupported"
+    )
+
+    assert values["modesSupported"] == 1 << 20

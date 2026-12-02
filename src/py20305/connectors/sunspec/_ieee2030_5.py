@@ -497,6 +497,19 @@ TRIP_CURVE: dict[str, tuple[int, str]] = {
 }
 #: The curves of one SunSpec trip curve set, in model order.
 TRIP_CURVES: tuple[str, ...] = ("MustTrip", "MayTrip", "MomCess")
+#: The DERControlType bit of each ride-through element (IEEE 2030.5-2023).
+TRIP_MODE_BIT: dict[str, int] = {
+    "opModHFRTMayTrip": 10,
+    "opModHFRTMustTrip": 11,
+    "opModHVRTMayTrip": 12,
+    "opModHVRTMomentaryCessation": 13,
+    "opModHVRTMustTrip": 14,
+    "opModLFRTMayTrip": 15,
+    "opModLFRTMustTrip": 16,
+    "opModLVRTMayTrip": 17,
+    "opModLVRTMomentaryCessation": 18,
+    "opModLVRTMustTrip": 19,
+}
 
 #: The core parameters that turn each function off.
 DISABLE: dict[str, dict[str, Any]] = {
@@ -727,6 +740,7 @@ __all__ = [
     "DISABLE",
     "TRIP_CURVE",
     "TRIP_CURVES",
+    "TRIP_MODE_BIT",
     "Controls",
     "alarm_status",
     "connect_status",
