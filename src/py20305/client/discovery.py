@@ -1805,12 +1805,17 @@ async def refresh_der_programs(
                     withdrawn.append((program_href, edev_href))
 
     # Prune programs no longer in any FSA's DERP list. Preserve programs
-    # from FSAs we couldn't reach (404) since we can't confirm removal.
+    # from FSAs we couldn't reach (404) since we can't confirm removal, and
+    # programs still mapped to a device whose list was not read: that list may
+    # name them, whichever FSA first named them. This keeps the program for
+    # the pair kept above.
     removed: list[str] = []
     for href, ps in list(state.der_programs.items()):
         if href in seen_programs:
             continue
         if ps.discovered_from_fsa_href in unreachable_fsas:
+            continue
+        if unverified_devices.intersection(mapping.program_to_devices.get(href, ())):
             continue
         logger.info("Removing stale program %s (no longer in any DERP list)", href)
         del state.der_programs[href]

@@ -370,6 +370,14 @@ class CsipClient:
         #: The hrefs this process acted for when the running rediscovery began.
         #: A lifecycle notification during the rediscovery is matched against it.
         self._scope_before_rediscovery: set[str] = set()
+        #: The program resources the source provided when the running
+        #: rediscovery began. Notifications about them stay excluded while the
+        #: rediscovery rebuilds the state, and after one that failed.
+        self._provided_before_rediscovery: set[str] = set()
+        #: Serializes a refresh of the assignments with set_assignments, so a
+        #: refresh never commits the state for an assignment set replaced
+        #: while it read.
+        self._assignments_lock = asyncio.Lock()
         self._dcap_path = dcap_path
         #: LFDI hex -> expected registration PIN. Verified once during the
         #: initial connect() discovery (not on rediscovery). Empty/None
@@ -458,7 +466,7 @@ class CsipClient:
             raise RuntimeError("set_assignments needs a client built with assignments")
         hrefs = frozenset(assignment_hrefs)
         read: set[str] = set()
-        async with self._rediscovery_lock:
+        async with self._rediscovery_lock, self._assignments_lock:
             self._assignments = hrefs
             if self._state.dcap is not None:
                 _, read = await refresh_assignments(self._http, self._state, hrefs, reread=False)
@@ -509,7 +517,10 @@ class CsipClient:
         Returns the hrefs of the programs dropped.
         """
         if self._assignments is not None:
-            removed, _ = await refresh_assignments(self._http, self._state, self._assignments)
+            async with self._assignments_lock:
+                # Read the set under the lock: set_assignments may have
+                # replaced it while this waited.
+                removed, _ = await refresh_assignments(self._http, self._state, self._assignments)
             return removed
         if self._program_source is None:
             return await refresh_der_programs(self._http, self._state, withdrawn=withdrawn) or []
@@ -2126,11 +2137,22 @@ class CsipClient:
         and DefaultDERControls. A process with a program source never acts for
         the DERProgramLists and DERPrograms it takes from the source.
         """
-        if self._program_source is not None and href in self._provided_resource_hrefs():
+        if self._program_source is not None and href in self._provided_hrefs():
             return False
         if not self._limits_scope() or self._rediscovery_lock.locked():
             return True
         return href in self._scope()
+
+    def _provided_hrefs(self) -> set[str]:
+        """Return the program resources the source provides, with the earlier set when it applies.
+
+        The earlier set applies while a rediscovery runs and after one that
+        failed, because the discovered state is then incomplete.
+        """
+        provided = self._provided_resource_hrefs()
+        if self._rediscovery_lock.locked() or self._rediscovery_error is not None:
+            provided |= self._provided_before_rediscovery
+        return provided
 
     def _scope(self) -> set[str]:
         """Return the hrefs this process acts for, with the earlier scope when it applies.
@@ -2626,6 +2648,11 @@ class CsipClient:
             logger.debug("Rediscovery already in progress, will re-run after completion")
             return False
 
+        # The assignments whose programs the last completed pass read. The host
+        # is told after the lock is released: its callback may call
+        # set_assignments, which waits for the lock.
+        read_assignments: set[str] = set()
+        failed = False
         async with self._rediscovery_lock:
             passes = 0
             # A status=1 resubscribe-suppression is deliberately NOT cleared here.
@@ -2658,6 +2685,8 @@ class CsipClient:
                 # state is incomplete, and the earlier scope still applies.
                 if self._limits_scope() and self._rediscovery_error is None:
                     self._scope_before_rediscovery = self._scoped_resource_hrefs()
+                if self._program_source is not None and self._rediscovery_error is None:
+                    self._provided_before_rediscovery = self._provided_resource_hrefs()
                 # Signal that state is being rebuilt — event timers that fire
                 # during this window will wait until discover() repopulates it.
                 self._state_ready.clear()
@@ -2775,7 +2804,7 @@ class CsipClient:
                     self._start_polls()
                     self._rediscovery_error = None
                     self._last_completed_pass = this_pass
-                    await self._programs_read(self._read_assignment_hrefs())
+                    read_assignments = self._read_assignment_hrefs()
                     logger.info("Rediscovery complete")
                 except Exception as exc:
                     # Re-arm the scheduler so the connectivity heartbeat (and polls)
@@ -2797,7 +2826,8 @@ class CsipClient:
                     )
                     self._rediscovery_error = exc
                     self._start_polls()
-                    return False
+                    failed = True
+                    break
                 if not self._rediscovery_pending:
                     break
                 if passes >= _MAX_REDISCOVERY_PASSES:
@@ -2823,6 +2853,9 @@ class CsipClient:
                 logger.info(
                     "Re-running rediscovery (structural change received during previous run)"
                 )
+        await self._programs_read(read_assignments)
+        if failed:
+            return False
         if self._on_rediscovered:
             # Outside the pass loop: a re-run means the state is still moving,
             # and a listener that rescheduled work per pass would do it twice.

@@ -8,6 +8,7 @@ their EndDevices and take the DERPrograms from it through ``program_source``.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Sequence
 
@@ -268,6 +269,50 @@ class TestProgramOnlyProcess:
         finally:
             await client.shutdown()
 
+    async def test_a_poll_running_during_set_assignments_keeps_only_the_new_assignments(
+        self, aiohttp_server
+    ):
+        fake = FakeTreeServer(devices=3)
+        base_url = await _serve(aiohttp_server, fake)
+        client = _program_process(base_url, [_fsa(0), _fsa(1)])
+        try:
+            await client.connect()
+            fake.hold = f"{_fsa(0)}/derp"
+            poll = asyncio.create_task(client.poll_now())
+            await fake.reached.wait()
+            update = asyncio.create_task(client.set_assignments([_fsa(2)]))
+            await asyncio.sleep(0.1)
+            fake.release.set()
+            await asyncio.gather(poll, update)
+
+            assert set(client.state.assignments) == {_fsa(2)}
+            assert list(client.state.der_programs) == ["/derp/2"]
+        finally:
+            await client.shutdown()
+
+    async def test_on_programs_read_may_call_set_assignments_after_a_rediscovery(
+        self, aiohttp_server
+    ):
+        fake = FakeTreeServer(devices=2)
+        base_url = await _serve(aiohttp_server, fake)
+        armed = False
+
+        async def on_read(hrefs: set[str]) -> None:
+            nonlocal armed
+            if armed:
+                armed = False
+                await client.set_assignments([_fsa(0), _fsa(1)])
+
+        client = _program_process(base_url, [_fsa(0)], on_programs_read=on_read)
+        try:
+            await client.connect()
+            armed = True
+
+            assert await asyncio.wait_for(client.trigger_rediscovery(), timeout=10) is True
+            assert client.assignments == frozenset({_fsa(0), _fsa(1)})
+        finally:
+            await client.shutdown()
+
     def test_assignments_and_a_device_filter_cannot_both_be_set(self):
         with pytest.raises(ValueError, match="assignments and device_filter"):
             CsipClient(
@@ -441,6 +486,53 @@ class TestProgramSource:
             assert every_device.acts_for_resource("/edev/0/fsa")
         finally:
             await every_device.shutdown()
+            await devices.shutdown()
+            await programs.shutdown()
+
+    async def test_program_notifications_stay_ignored_while_a_rediscovery_runs(
+        self, aiohttp_server
+    ):
+        fake = FakeTreeServer(devices=2)
+        base_url = await _serve(aiohttp_server, fake)
+        programs = _program_process(base_url, [_fsa(1)])
+        devices = _device_process(base_url, [1], RecordingDispatcher(), source=programs)
+        try:
+            await programs.connect()
+            await devices.connect()
+            fake.hold = "/edev"
+            rediscovery = asyncio.create_task(devices.trigger_rediscovery())
+            await fake.reached.wait()
+
+            assert not devices.acts_for_resource("/derp/1/derc")
+            assert not devices.acts_for_resource(f"{_fsa(1)}/derp")
+            fake.release.set()
+            assert await rediscovery is True
+        finally:
+            await devices.shutdown()
+            await programs.shutdown()
+
+    async def test_program_notifications_stay_ignored_after_a_failed_rediscovery(
+        self, aiohttp_server
+    ):
+        fake = FakeTreeServer(devices=2)
+        base_url = await _serve(aiohttp_server, fake)
+        programs = _program_process(base_url, [_fsa(1)])
+        # No device filter: without one, every resource outside the provided
+        # programs is in scope, so only the exclusion keeps these out.
+        devices = CsipClient(base_url, reconcile_enabled=False, program_source=programs)
+        try:
+            await programs.connect()
+            await devices.connect()
+
+            def refuse(i: int) -> str:
+                raise RuntimeError("server error")
+
+            fake._fsa_list = refuse  # type: ignore[method-assign]
+            assert await devices.trigger_rediscovery() is False
+
+            assert not devices.acts_for_resource("/derp/1/derc")
+            assert not devices.acts_for_resource(f"{_fsa(1)}/derp")
+        finally:
             await devices.shutdown()
             await programs.shutdown()
 

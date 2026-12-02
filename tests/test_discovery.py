@@ -2562,6 +2562,45 @@ async def test_refresh_derp_keeps_the_pairs_of_a_device_whose_program_list_was_n
 
 
 @pytest.mark.asyncio
+async def test_refresh_derp_keeps_a_program_mapped_to_a_device_whose_list_is_unread():
+    """The program first named by a withdrawn FSA stays while an unread list may name it."""
+    client, _ = _two_devices_one_program()
+    state = DiscoveredState()
+    await discover(client, state)  # type: ignore[arg-type]
+    assert state.der_programs["/derp/1"].discovered_from_fsa_href == "/fsa/1"
+
+    client._responses["/fsa/1/derp"] = _make_derp_list()
+    client._responses["/fsa/2/derp"] = []
+    removed = await refresh_der_programs(client, state)  # type: ignore[arg-type]
+
+    assert removed == []
+    assert "/derp/1" in state.der_programs
+    assert state.device_mapping.program_to_devices["/derp/1"] == ["/edev/2"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_derp_keeps_a_source_program_mapped_to_a_device_the_source_cannot_judge():
+    """A source that gives no programs for one assignment and does not know another."""
+    client, _ = _two_devices_one_program(second_device_fsas=("/fsa/2", "/fsa/3"))
+    state = DiscoveredState()
+    await discover(client, state)  # type: ignore[arg-type]
+
+    class Source:
+        async def programs_for(self, assignment_href: str) -> list[Any] | None:
+            return None if assignment_href == "/fsa/3" else []
+
+    removed = await refresh_der_programs(
+        client,  # type: ignore[arg-type]
+        state,
+        program_source=Source(),  # type: ignore[arg-type]
+    )
+
+    assert removed == []
+    assert "/derp/1" in state.der_programs
+    assert state.device_mapping.program_to_devices["/derp/1"] == ["/edev/2"]
+
+
+@pytest.mark.asyncio
 async def test_refresh_derp_removes_the_pairs_of_a_device_whose_program_list_is_served_empty():
     """The counterpart: a list that is served and names nothing is a withdrawal."""
     client, _ = _two_devices_one_program()
