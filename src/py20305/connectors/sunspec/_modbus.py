@@ -1877,6 +1877,7 @@ class SunSpecModbusConnector:
         leaves the earlier value on the device, so the earlier record stands.
         """
         previous = self._charge_limits[slot]
+        previous_baseline = self._charge_baseline
         none_before = all(w is None for w in self._charge_limits.values())
         self._charge_limits[slot] = watts
         active = [w for w in self._charge_limits.values() if w is not None]
@@ -1887,8 +1888,6 @@ class SunSpecModbusConnector:
                 return
             if none_before and active and self._charge_baseline is None:
                 self._charge_baseline = _finite(model_702.WChaRteMax.cvalue)
-            if not active:
-                self._charge_baseline = None
             rating = model_702.WChaRteMaxRtg.cvalue
             target = min(min(active), rating) if active else rating
             # Unreachable while the rating is a uint16 at W_SF, as the support
@@ -1897,8 +1896,13 @@ class SunSpecModbusConnector:
             model_702.WChaRteMax.cvalue = target
             model_702.write()
         except Exception:
+            # A refused write leaves the device as it was, so the limits and the
+            # captured setting stay as they were too.
             self._charge_limits[slot] = previous
+            self._charge_baseline = previous_baseline
             raise
+        if not active:
+            self._charge_baseline = None
 
     def _update_p_lim_w_sync(self, params: dict[str, Any], slot: str) -> None:
         """Apply opModMaxLimWInject (``"inj"``) / opModMaxLimWAbsorb (``"abs"``).
@@ -2589,8 +2593,10 @@ class SunSpecModbusConnector:
         amount = "watts" if kind == "w" else "vars"
 
         if params.get("mode_enable") != 1:
-            self._delta_baseline.pop(control, None)
             apply({"mode_enable": 0}, control)
+            # Forgotten only once the withdrawal went through, so a failed one
+            # retried does not start from a new reading.
+            self._delta_baseline.pop(control, None)
             return
 
         delta = _as_number(params.get("delta"), control, "delta")
@@ -2611,8 +2617,10 @@ class SunSpecModbusConnector:
         target = baseline + delta
         if params.get("bidirectional") == _DELTA_SHALL_NOT_CROSS and baseline * target < 0:
             target = 0.0
-        apply({"mode_enable": 1, amount: target}, control)
+        # Recorded before the write: a write that reached the device but failed
+        # its readback must not have the delta added again on a retry.
         self._delta_baseline[control] = (delta, baseline)
+        apply({"mode_enable": 1, amount: target}, control)
 
     def _update_p_lim_pct_abs_sync(self, params: dict[str, Any]) -> None:
         """Apply opModMaxLimPctWAbsorb, an absorb limit as a percent of setMaxChargeRateW.

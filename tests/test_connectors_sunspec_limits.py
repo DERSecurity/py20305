@@ -320,6 +320,40 @@ async def test_withdrawing_delta_w_lowers_the_enable_and_forgets_the_starting_re
     assert m704.WSet.value == 3500
 
 
+async def test_a_delta_retried_after_a_failed_readback_does_not_add_the_change_twice() -> None:
+    m701 = _Model(W=2000, Var=0)
+    m704 = _model_704()
+    core = _core({701: m701, 702: _model_702(), 704: m704})
+    # The device takes the setpoint and enable, but the enable readback fails.
+    with (
+        patch.object(core, "_update_enable", side_effect=OSError("readback failed")),
+        pytest.raises(OSError),
+    ):
+        await _apply(core, "opModDeltaW", True, {"value": 500, "multiplier": 0})
+    m701.W.value = 2500  # the DER followed the setpoint that was written
+
+    await _apply(core, "opModDeltaW", True, {"value": 500, "multiplier": 0})
+
+    assert m704.WSet.value == 2500
+
+
+async def test_a_failed_delta_withdrawal_keeps_the_starting_reading() -> None:
+    m701 = _Model(W=2000, Var=0)
+    m704 = _model_704()
+    core = _core({701: m701, 702: _model_702(), 704: m704})
+    await _apply(core, "opModDeltaW", True, {"value": 500, "multiplier": 0})
+    with (
+        patch.object(core, "_update_enable", side_effect=OSError("write failed")),
+        pytest.raises(OSError),
+    ):
+        await _apply(core, "opModDeltaW", False)
+    m701.W.value = 2500
+
+    await _apply(core, "opModDeltaW", True, {"value": 500, "multiplier": 0})
+
+    assert m704.WSet.value == 2500
+
+
 @pytest.mark.parametrize(
     ("bidirectional", "expected"),
     [
@@ -404,6 +438,21 @@ async def test_percent_absorb_base_stays_the_setting_from_before_the_first_limit
     await _apply(core, "opModMaxLimWAbsorb", False)
 
     assert m702.WChaRteMax.value == 2000  # 50% of 4000, not of the 1000 in force
+
+
+async def test_a_refused_last_charge_clear_keeps_the_captured_charge_setting() -> None:
+    m702 = _model_702(WChaRteMax=4000)
+    core = _core({702: m702})
+    await _apply(core, "opModMaxLimWAbsorb", True, {"value": 1000, "multiplier": 0})
+    m702.refuse_writes = True
+    with pytest.raises(OSError):
+        await _apply(core, "opModMaxLimWAbsorb", False)
+    m702.refuse_writes = False
+
+    await _apply(core, "opModMaxLimPctWAbsorb", True, 5000)
+    await _apply(core, "opModMaxLimWAbsorb", False)
+
+    assert m702.WChaRteMax.value == 2000  # 50% of the device's own 4000 W
 
 
 async def test_percent_absorb_limit_is_not_supported_without_a_charge_rate_rating() -> None:
