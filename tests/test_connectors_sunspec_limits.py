@@ -256,6 +256,35 @@ async def test_target_w_that_does_not_fit_the_register_is_refused_before_any_wri
     assert m704.WSetEna.value == 0
 
 
+@pytest.mark.parametrize(
+    ("element", "models"),
+    [
+        pytest.param("opModTargetVar", {702}, id="target-var-without-704"),
+        pytest.param("opModDeltaVar", {701, 702}, id="delta-var-without-704"),
+        pytest.param("opModDeltaW", {702, 704}, id="delta-w-without-701"),
+    ],
+)
+async def test_a_setpoint_control_on_a_device_without_its_model_is_declined(
+    element: str, models: set[int]
+) -> None:
+    available = {701: _Model(W=2000, Var=0), 702: _model_702(), 704: _model_704()}
+    core = _core({mid: available[mid] for mid in models})
+
+    with pytest.raises(ModeNotSupportedError) as raised:
+        await _apply(core, element, True, {"value": 500, "multiplier": 0})
+
+    assert response_code_for_dispatch_error(raised.value) == ResponseCode.NOT_SUPPORTED
+
+
+@pytest.mark.parametrize("element", ["opModTargetVar", "opModDeltaVar", "opModDeltaW"])
+async def test_withdrawing_a_setpoint_control_on_a_device_without_model_704_is_a_no_op(
+    element: str,
+) -> None:
+    core = _core({701: _Model(W=2000, Var=0), 702: _model_702()})
+
+    await _apply(core, element, False)
+
+
 async def test_target_var_that_does_not_fit_the_register_is_refused_before_any_write() -> None:
     m704 = _model_704(VarSet_SF=-3)
     core = _core({704: m704})

@@ -170,7 +170,11 @@ reactive power setpoint, shared by `opModFixedVar`, `opModTargetVar` and
 these controls is withdrawn while another still holds the setpoint, as when an
 event ends over a default control, the remaining control's setpoint is written
 again and the enable stays raised; the enable is lowered when the last one is
-withdrawn.
+withdrawn. Which controls hold a setpoint is recorded in memory as they are
+applied. A client that restarts, or takes a device over from another process,
+starts with no record for controls it did not apply itself, so withdrawing one
+control then lowers the enable even if another such control is still in force,
+until that control is applied again.
 
 `opModDeltaW` and `opModDeltaVar` change power "relative to the current active
 (reactive) power input or output at the time the DERControl begins" (IEEE

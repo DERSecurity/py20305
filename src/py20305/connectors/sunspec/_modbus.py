@@ -2510,13 +2510,14 @@ class SunSpecModbusConnector:
         Model 704 has one reactive power setpoint, which opModFixedVar also uses:
         withdrawing either control lowers ``VarSetEna``.
         """
-        model = self._get_model(704)
         if params.get("mode_enable") != 1:
-            if self._withdraw_setpoint("var", control):
+            if self._withdraw_setpoint("var", control) or not self._has_model(704):
                 return
+            model = self._get_model(704)
             if model.VarSetEna.value is not None:
                 self._update_enable(model.VarSetEna, 0, "Set Reactive Power")
             return
+        model = self._model_or_decline(704, control)
 
         vars_ = _as_number(params.get("vars"), control, "var")
         missing = _unimplemented_points(model, ("VarSetEna", "VarSetMod", "VarSet"))
@@ -2533,6 +2534,22 @@ class SunSpecModbusConnector:
         model.write()
         self._update_enable(model.VarSetEna, 1, "Set Reactive Power")
         self._hold_setpoint("var", control, lambda: self._update_target_var_sync(params, control))
+
+    def _has_model(self, mid: int) -> bool:
+        """Return whether the scan found SunSpec model ``mid`` on the device."""
+        return bool(self._target.models.get(mid))
+
+    def _model_or_decline(self, mid: int, control: str) -> Any:
+        """Return model ``mid`` read from the device, or decline ``control`` without it.
+
+        A device without the model cannot take the control, which is a decline
+        (status 251) for that mode only, not a connection error that would stop
+        the other modes of the same control. A failed read of a model the
+        device has is still a connection error.
+        """
+        if not self._has_model(mid):
+            self._control_unsupported(control, f"this device has no model {mid}")
+        return self._get_model(mid)
 
     def _hold_setpoint(
         self, kind: str, control: str, write: Callable[..., None], params: Any = None
@@ -2559,6 +2576,10 @@ class SunSpecModbusConnector:
         setpoint, as when an event ends over a default control the processor has
         just applied, that control's setpoint is written again and the enable is
         left raised. The caller lowers the enable only when this returns False.
+
+        The record is built as controls are applied, in memory. After a restart
+        or a handover it holds only what this process applied, so a control still
+        in force that was not applied again is not known here.
         """
         owners = self._setpoint_owners[kind]
         owners.pop(control, None)
@@ -2593,18 +2614,20 @@ class SunSpecModbusConnector:
         amount = "watts" if kind == "w" else "vars"
 
         if params.get("mode_enable") != 1:
-            apply({"mode_enable": 0}, control)
+            if self._has_model(704):
+                apply({"mode_enable": 0}, control)
             # Forgotten only once the withdrawal went through, so a failed one
             # retried does not start from a new reading.
             self._delta_baseline.pop(control, None)
             return
 
         delta = _as_number(params.get("delta"), control, "delta")
+        self._model_or_decline(704, control)
         held = self._delta_baseline.get(control)
         if held is not None and held[0] == delta:
             baseline = held[1]
         else:
-            model_701 = self._get_model(701)
+            model_701 = self._model_or_decline(701, control)
             reading = _finite(model_701.W.cvalue if kind == "w" else model_701.Var.cvalue)
             if reading is None:
                 self._control_unsupported(
