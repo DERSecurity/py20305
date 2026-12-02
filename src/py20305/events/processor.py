@@ -39,6 +39,7 @@ from py20305.events.randomization import NO_DEVICE, RandomizationCache
 from py20305.events.response import (
     ResponseCode,
     ResponseTracker,
+    post_default_response,
     post_der_response,
     response_code_for_dispatch_error,
 )
@@ -291,6 +292,9 @@ class EventProcessor:
         #: Each event's control as XML, with the object it was serialized from.
         self._control_xml: dict[bytes, tuple[Dercontrol1, str]] = {}
         self._dderc_tracker = DdercTracker()
+        #: Each program's DefaultDERControl as the last pass saw it, so the next
+        #: pass can find the values the server removed from it.
+        self._last_defaults: dict[str, DefaultDercontrol | None] = {}
         self._timer_mgr = EventTimerManager(shutdown)
         self._mode_tracker = ActiveModeTracker()
         self._closed = False
@@ -599,6 +603,12 @@ class EventProcessor:
         self._forget_unstored_no_longer_served(program_href)
         self._response_tracker.prune(now)
 
+        # Stop applying any value the server took out of the default since the
+        # last pass, before the default is written again without it.
+        await self._release_removed_default_values(program_href)
+        if self._closed:
+            return
+
         # Apply DDERC to devices that have no active events.
         # Per IEEE 2030.5 §10.10, the DefaultDERControl is the baseline
         # operating state and should be active whenever no event overrides it.
@@ -651,6 +661,7 @@ class EventProcessor:
         # The program is gone -- drop its baseline relay slot so the cache stays
         # bounded by live program count.
         self._relay_snapshots.pop(("default_baseline", program_href), None)
+        self._last_defaults.pop(program_href, None)
         for mrid, program in list(self._audit_unstored_seen.items()):
             if program == program_href:
                 del self._audit_unstored_seen[mrid]
@@ -3074,6 +3085,163 @@ class EventProcessor:
                 self._dderc_tracker.record_application(
                     lfdi, program_href, dderc_mrid, derp_state.primacy, written, dderc_content
                 )
+
+    async def _release_removed_default_values(self, program_href: str) -> None:
+        """Stop applying the values the server removed from a program's default.
+
+        IEEE 2030.5-2023 Table 31 status 6 covers "the executing
+        DefaultDERControl value has been removed", reported when the client
+        first detects it, so a removed value stops at once rather than staying
+        on the device until some later event ends. A removed value was executing
+        on a device when no running event held the mode there and no
+        higher-priority program's default named it. Each such mode falls to the
+        default of the next program that names it (§10.10.4.2.1), or is
+        withdrawn to the device's own setting when none does (CSIP §4.4.2). The
+        removal is answered with status 6 when the default's responseRequired
+        asks for it.
+
+        A default the server no longer serves (404, 204 or no link) counts as
+        every value removed. A default that could not be read is kept as it was
+        by discovery, so a transient failure removes nothing.
+        """
+        derp_state = self._state.der_programs.get(program_href)
+        if derp_state is None:
+            return
+        if derp_state.default_dercontrol_unread:
+            # The read failed, so nothing is known to be removed. The default
+            # from before is kept for the next comparison.
+            return
+        current = derp_state.default_dercontrol
+        previous = self._last_defaults.get(program_href)
+        self._last_defaults[program_href] = current
+        if previous is None:
+            return
+        removed = get_active_mode_names(previous.dercontrol_base) - (
+            get_active_mode_names(current.dercontrol_base) if current is not None else frozenset()
+        )
+        if not removed:
+            return
+
+        active_events = [r for r in self._store.by_state(EventState.ACTIVE) if not r.opted_out]
+        local_lfdis = self._group_local_lfdis(program_href)
+        cause = previous.m_rid.value
+        applies: list[tuple[str, bytes, DerProgramState, DefaultDercontrol, frozenset[str]]] = []
+        withdrawals: list[tuple[str, frozenset[str]]] = []
+        answered: list[tuple[bytes, frozenset[str]]] = []
+        for dev_href in self._unique_devices(program_href):
+            lfdi = self._get_device_lfdi(dev_href)
+            if lfdi is None:
+                continue
+            held = self._modes_running_in(self._reach_of(program_href, [dev_href]), active_events)
+            executing = removed - held - self._modes_of_higher_defaults(dev_href, program_href)
+            if not executing:
+                continue
+            logger.info(
+                "DefaultDERControl %s of %s no longer carries %s; releasing them on %s",
+                cause.hex()[:8],
+                program_href,
+                sorted(executing),
+                dev_href,
+            )
+            answered.append((lfdi, executing))
+            covered: set[str] = set()
+            for program, supplied in self._default_modes_by_program(dev_href):
+                taken = supplied & executing
+                if not taken or program.default_dercontrol is None:
+                    continue
+                default = program.default_dercontrol
+                carried = get_active_mode_names(default.dercontrol_base)
+                effective = self._default_without(default, carried - taken, settings=True)
+                applies.append((dev_href, lfdi, program, effective, frozenset(taken)))
+                covered |= taken
+            uncovered = executing - covered
+            if uncovered:
+                withdrawals.append((dev_href, frozenset(uncovered)))
+
+        coros: list[Coroutine[Any, Any, None]] = []
+        for dev_href, _lfdi, program, effective, _taken in applies:
+            if local_lfdis is not None:
+                coros.extend(
+                    self._dispatcher.apply_default_control_by_lfdi(
+                        local, effective, program.der_curves, cause_mrid=cause
+                    )
+                    for local in dict.fromkeys(local_lfdis)
+                )
+            else:
+                coros.append(
+                    self._dispatcher.apply_default_control(
+                        dev_href, effective, program.der_curves, cause_mrid=cause
+                    )
+                )
+        for dev_href, modes in withdrawals:
+            if local_lfdis is not None:
+                coros.extend(
+                    self._dispatcher.disable_modes_by_lfdi(local, modes, cause_mrid=cause)
+                    for local in dict.fromkeys(local_lfdis)
+                )
+            else:
+                coros.append(self._dispatcher.disable_modes(dev_href, modes, cause_mrid=cause))
+        results = await asyncio.gather(*coros, return_exceptions=True)
+        for failure in (r for r in results if isinstance(r, Exception)):
+            logger.warning(
+                "Releasing values removed from DefaultDERControl %s failed: %s",
+                cause.hex()[:8],
+                failure,
+            )
+        if not any(isinstance(r, Exception) for r in results):
+            for _dev_href, lfdi, program, effective, taken in applies:
+                assert program.default_dercontrol is not None
+                self._dderc_tracker.record_application(
+                    lfdi,
+                    program.href,
+                    effective.m_rid.value,
+                    program.primacy,
+                    taken,
+                    _default_content(program.default_dercontrol),
+                )
+
+        for lfdi, modes in answered:
+            await post_default_response(
+                self._http,
+                previous,
+                ResponseCode.CANCELLED,
+                lfdi,
+                self._response_tracker,
+                modes=self._default_without(
+                    previous, get_active_mode_names(previous.dercontrol_base) - modes
+                ).dercontrol_base,
+                now_ts=int(self._timebase.now()),
+                supported_modes2=await self._supported_modes2(lfdi),
+            )
+
+    def _modes_of_higher_defaults(self, dev_href: str, program_href: str) -> frozenset[str]:
+        """Return the modes named by defaults that outrank ``program_href``'s on a device.
+
+        Programs rank by primacy, then by the order the device was assigned to
+        them, as in :meth:`_default_modes_by_program`. A mode one of them names
+        was governed by that default, not by ``program_href``'s.
+        """
+        programs = list(
+            dict.fromkeys(self._state.device_mapping.device_to_programs.get(dev_href, []))
+        )
+
+        def rank(href: str) -> tuple[int, int]:
+            program = self._state.der_programs.get(href)
+            primacy = program.primacy if program is not None else 0
+            index = programs.index(href) if href in programs else len(programs)
+            return primacy, index
+
+        mine = rank(program_href)
+        modes: set[str] = set()
+        for href in programs:
+            if href == program_href:
+                continue
+            program = self._state.der_programs.get(href)
+            if program is None or program.default_dercontrol is None:
+                continue
+            if rank(href) < mine:
+                modes |= get_active_mode_names(program.default_dercontrol.dercontrol_base)
+        return frozenset(modes)
 
     def _default_modes_by_program(
         self, dev_href: str

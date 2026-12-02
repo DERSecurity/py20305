@@ -69,19 +69,14 @@ DISABLE_CALLS: tuple[tuple[str, dict[str, Any]], ...] = tuple(
 #: Device roles that take no controls.
 _METER_ROLES = frozenset({"site_meter", "der_meter"})
 
-#: Elements an event end does not withdraw. Ending an event that disconnected
-#: a device is not an order to reconnect it, and the default control says what
-#: to do.
-_KEPT_AT_EVENT_END = frozenset(
-    {"opModConnect", "opModEnergize", "opModGridConnectPermit", "opModIslandPermit"}
-)
-
 #: The withdrawal call for each mode the event processor tracks: DERControlBase
-#: field names and the CSIP-AUS limit element names.
+#: field names and the CSIP-AUS limit element names. Connect, energize and the
+#: two permits are withdrawn like every other mode. With no event and no
+#: DefaultDERControl naming a mode, the DER reverts to its own default setting
+#: (IEEE 2030.5-2023 §10.10.4.2.1; CSIP §4.4.2), so a device an event
+#: disconnected does not stay disconnected after the event ends.
 FIELD_DISABLE_CALLS: dict[str, tuple[str, dict[str, Any]]] = {
-    mode: (element.method, dict(DISABLED))
-    for mode, element in ELEMENT_BY_MODE.items()
-    if element.element not in _KEPT_AT_EVENT_END
+    mode: (element.method, dict(DISABLED)) for mode, element in ELEMENT_BY_MODE.items()
 }
 
 
@@ -103,7 +98,6 @@ def unused_update_methods(connector_class: type) -> list[str]:
     )
 
 
-
 @dataclass(eq=False)
 class _PendingRelay:
     """A schedule relay that has not queued its deliveries yet."""
@@ -114,6 +108,7 @@ class _PendingRelay:
     queued: asyncio.Future[None]
     #: The relay groups the relay delivers to, known once ``resolved`` is set.
     groups: set[object] = field(default_factory=set)
+
 
 class ConnectorDispatcher:
     """Implements ControlDispatcher protocol using the connector system.

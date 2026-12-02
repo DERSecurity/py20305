@@ -8,6 +8,7 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable, Iterable
+from functools import partial
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
@@ -352,6 +353,10 @@ class CsipClient:
         #: emit a WARNING ~96 times/day. Reset to False once a link is discovered so a
         #: subsequent server-side fix is also logged (and a regression re-warns).
         self._no_sub_link_warned = False
+        #: Resources this client has held a subscription to. A new subscription
+        #: to one of them re-establishes a lost one, and the resource is read
+        #: again for what changed while it was missing.
+        self._subscribed_before: set[str] = set()
 
     @property
     def device_filter(self) -> DeviceFilter | None:
@@ -1638,6 +1643,11 @@ class CsipClient:
             )
             if self._subscription_manager:
                 await self._auto_subscribe()
+                # IEEE 2030.5-2023 §8.9.3.4 g): after a perceived loss of
+                # connectivity, poll the resources of interest, the subscribed
+                # ones included. Their scheduled polls are suppressed, and a
+                # notification sent during the loss never arrived.
+                await self._repoll_subscribed_resources("a recovered connection")
 
     async def _poll_with_404_recovery(
         self,
@@ -1839,12 +1849,72 @@ class CsipClient:
             )
             self._no_sub_link_warned = False
 
+        active_before = {s.subscribed_resource for s in mgr.active_subscriptions}
+        # Adopted and restored subscriptions count as held too.
+        self._subscribed_before |= active_before
+        resubscribed: list[tuple[str, str]] = []
         for resource, rtype in self._compute_desired_subscriptions():
             if mgr.resubscribe_suppressed(resource):
                 # Server cancelled this resource's subscription (status=1); honour
                 # it (poll-only) instead of re-subscribing. Cleared on rediscovery.
                 continue
-            await mgr.subscribe(agg_sub_href, resource, rtype)
+            state = await mgr.subscribe(agg_sub_href, resource, rtype)
+            if state is None or resource in active_before:
+                continue
+            if resource in self._subscribed_before:
+                resubscribed.append((resource, rtype))
+            self._subscribed_before.add(resource)
+        if resubscribed:
+            # IEEE 2030.5-2023 §8.9.3.4 g): no notification covers a change made
+            # while the subscription was missing, so read each resource whose
+            # subscription was just re-established.
+            await self._repoll_resources(resubscribed, "a re-established subscription")
+
+    async def _repoll_resources(self, resources: list[tuple[str, str]], reason: str) -> None:
+        """Read each ``(resource, resource type)`` now and act on what it holds.
+
+        A DERControlList or DefaultDERControl is read for its program alone; a
+        DERProgramList, FSAList, EndDeviceList or tariff list by the poll that
+        covers it. Skipped while a rediscovery runs, since that reads every
+        resource. A failure is logged and left to the resource's scheduled poll.
+        """
+        if self._rediscovery_lock.locked():
+            return
+        kinds = {rtype for _resource, rtype in resources}
+        controls = [r for r, t in resources if t in ("DERControlList", "DefaultDERControl")]
+        polls: list[Callable[[], Awaitable[Any]]] = []
+        if "EndDeviceList" in kinds:
+            polls.append(self._do_poll_edev)
+        if "FSAList" in kinds:
+            polls.append(self._do_poll_fsa)
+        if "DERProgramList" in kinds:
+            # The full program poll also reads every DERControlList and default.
+            polls.append(self._do_poll_derp)
+            controls = []
+        if kinds & {"TariffProfileList", "TimeTariffIntervalList"}:
+            polls.append(self._do_poll_tariff)
+        for resource in dict.fromkeys(controls):
+            polls.append(partial(self._repoll_control_resource, resource))
+        logger.info("Reading %s after %s", ", ".join(sorted(r for r, _ in resources)), reason)
+        for poll in polls:
+            try:
+                await poll()
+            except Exception:
+                logger.warning("Reading resources after %s failed", reason, exc_info=True)
+
+    async def _repoll_control_resource(self, resource: str) -> None:
+        """Read one program's controls, or every program's when the program is unknown."""
+        if not await self._do_poll_derp_targeted(resource):
+            await self._do_poll_derp()
+
+    async def _repoll_subscribed_resources(self, reason: str) -> None:
+        """Read every resource that has an active subscription."""
+        mgr = self._subscription_manager
+        if mgr is None:
+            return
+        resources = [(s.subscribed_resource, s.resource_type) for s in mgr.active_subscriptions]
+        if resources:
+            await self._repoll_resources(resources, reason)
 
     async def process_notification(self, notification: bytes | Notification) -> bool:
         """Process one notification received by any process acting as this client.
@@ -2074,10 +2144,18 @@ class CsipClient:
             # rule r). The suppression persists across rediscovery and is cleared
             # only on a genuine reconnect, so an unrelated rediscovery
             # can't undo the honoured cancellation.
+            resource_type = mgr.resource_type_for(notification.subscription_uri)
             mgr.mark_cancelled(notification.subscription_uri)
             mgr.remove_notifications_for(notification.subscribed_resource)
             mgr.suppress_resubscribe(notification.subscribed_resource)
             self._update_poll_suppression()
+            # The resource is polled from here on, but its next scheduled poll
+            # can be a full interval away. Read it now (§8.9.3.4 g).
+            if resource_type is not None:
+                await self._repoll_resources(
+                    [(notification.subscribed_resource, resource_type)],
+                    "a subscription the server cancelled",
+                )
         elif notification.status == STATUS_RESOURCE_MOVED:
             # Resource URI changed -> the server terminated the sub (rule h,
             # status=2). Record the new location for visibility, then rediscover
@@ -2190,9 +2268,7 @@ class CsipClient:
         except Exception:
             if mgr is not None:
                 mgr.forget_notification(subscribed_resource)
-            logger.warning(
-                "Follow-up re-poll for %s failed", subscribed_resource, exc_info=True
-            )
+            logger.warning("Follow-up re-poll for %s failed", subscribed_resource, exc_info=True)
 
     async def _cancel_notification_followups(self) -> None:
         """Cancel the pending follow-up re-polls and wait for them to stop."""

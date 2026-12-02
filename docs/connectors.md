@@ -421,9 +421,19 @@ A control that names a curve the client does not hold withdraws that element
 the element too: IEEE 2030.5-2023 says a disabled DERControl mode "follows the
 rules and guidelines as if the DERControl Mode were not disabled", so it takes
 part in event precedence like any other and then withdraws the mode.
-When an event ends, the client withdraws each element it set that the
-DefaultDERControl does not carry, except connect, energize and the permits:
-ending an event that disconnected a device is not an order to reconnect it.
+When an event ends, the client withdraws each element it set that no
+DefaultDERControl carries, connect, energize and the permits included. IEEE
+2030.5-2023 §10.10.4.2.1 manages a mode with no active event by the default
+control, and the CSIP implementation guide (§4.4.2) has the DER revert to its
+own default setting where no DefaultDERControl names the mode. A withdrawn
+`opModConnect` or `opModEnergize` (`{"enabled": False}`) therefore means
+"return to the device's own configured setting", which for most DER is
+connected: a device an event disconnected does not stay disconnected after the
+event ends.
+
+When the server removes a value from a DefaultDERControl, the client stops
+applying it at once. The mode falls to the default of the next program that
+names it, or is withdrawn when none does.
 
 ### Configuring a device
 

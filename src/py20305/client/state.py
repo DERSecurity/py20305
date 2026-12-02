@@ -105,6 +105,11 @@ class DerProgramState:
     #: adds a control between two page reads shifts the later pages, so a list
     #: read in more than one page can miss a control it still serves.
     der_controls_pages: int = 0
+    #: True when the last read of the DefaultDERControl failed or did not parse,
+    #: so ``default_dercontrol`` is not what the server serves. ``None`` there
+    #: then means "unknown", not "removed", and the event processor does not
+    #: release the default's values on the strength of it.
+    default_dercontrol_unread: bool = False
     #: Read ticket of the read that last set each child resource, by resource
     #: name. Discovery drops a read that finishes after a newer read of the same
     #: resource has already set it, so older data cannot overwrite newer data.

@@ -350,6 +350,7 @@ async def _discover_program(client: Sep2Client, derp: Any, derp_href: str) -> De
         try:
             dderc = await client.get(dderc_href, DefaultDercontrol)
             derp_state.default_dercontrol = dderc
+            derp_state.default_dercontrol_unread = False
             if hasattr(dderc, "subscribable") and dderc.subscribable:
                 derp_state.dderc_subscribable = True
         except Sep2ProtocolError as exc:
@@ -367,6 +368,7 @@ async def _discover_program(client: Sep2Client, derp: Any, derp_href: str) -> De
                 raise
         except Sep2PayloadError as exc:
             logger.warning("Skipping DDERC for program %s: %s", derp_href, exc)
+            derp_state.default_dercontrol_unread = True
 
     # DER control list
     derc_list_href = _extract_href(derp.dercontrol_list_link)
@@ -1020,6 +1022,7 @@ async def refresh_der_controls(client: Sep2Client, state: DiscoveredState) -> No
                 dderc = await client.get(dderc_href, DefaultDercontrol)
                 if _read_lands(derp_state, "default_dercontrol", ticket):
                     derp_state.default_dercontrol = dderc
+                    derp_state.default_dercontrol_unread = False
             except Sep2ProtocolError as exc:
                 if exc.status_code in (404, 204):
                     logger.debug(
@@ -1027,19 +1030,23 @@ async def refresh_der_controls(client: Sep2Client, state: DiscoveredState) -> No
                     )
                     if _read_lands(derp_state, "default_dercontrol", ticket):
                         derp_state.default_dercontrol = None
+                        derp_state.default_dercontrol_unread = False
                 else:
                     raise
             except Sep2PayloadError as exc:
                 logger.warning("Skipping DDERC refresh at %s: %s", dderc_href, exc)
+                derp_state.default_dercontrol_unread = True
             except Exception:
                 logger.warning(
                     "Failed to parse DDERC at %s during refresh, skipping",
                     dderc_href,
                     exc_info=True,
                 )
+                derp_state.default_dercontrol_unread = True
         elif _read_lands(derp_state, "default_dercontrol", ticket):
             # Server removed the DefaultDERControl link — clear cached value
             derp_state.default_dercontrol = None
+            derp_state.default_dercontrol_unread = False
 
         # Refresh DERCurve list before controls, so any new curves a fresh
         # control might reference are already cached when the translation
@@ -1116,6 +1123,7 @@ async def refresh_der_controls_for_program(
             dderc = await client.get(dderc_href, DefaultDercontrol)
             if _read_lands(derp_state, "default_dercontrol", ticket):
                 derp_state.default_dercontrol = dderc
+                derp_state.default_dercontrol_unread = False
         except Sep2ProtocolError as exc:
             if exc.status_code in (404, 204):
                 logger.debug(
@@ -1125,12 +1133,14 @@ async def refresh_der_controls_for_program(
                 )
                 if _read_lands(derp_state, "default_dercontrol", ticket):
                     derp_state.default_dercontrol = None
+                    derp_state.default_dercontrol_unread = False
             else:
                 raise
         except Sep2PayloadError as exc:
             if strict:
                 raise
             logger.warning("Skipping DDERC targeted refresh at %s: %s", dderc_href, exc)
+            derp_state.default_dercontrol_unread = True
         except Exception:
             if strict:
                 raise
@@ -1139,8 +1149,10 @@ async def refresh_der_controls_for_program(
                 dderc_href,
                 exc_info=True,
             )
+            derp_state.default_dercontrol_unread = True
     elif _read_lands(derp_state, "default_dercontrol", ticket):
         derp_state.default_dercontrol = None
+        derp_state.default_dercontrol_unread = False
 
     # Refresh DERCurve list before controls so any newly-referenced curves
     # are cached when the translation layer resolves curve links.

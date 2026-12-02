@@ -157,6 +157,21 @@ re-POSTs it to the list. `subscription.backstop_poll_seconds` (default 900)
 sets how often a subscribed resource is still polled, in case notifications
 stop; it is never faster than the resource's pollRate.
 
+A change made while a subscription is missing sends no notification, so the
+client reads the resource at once when the subscription is lost or comes back,
+rather than waiting for the next scheduled poll (IEEE 2030.5-2023 §8.9.3.4 f and
+g). That covers three cases:
+
+- the server cancels a subscription with status 1;
+- the client creates a subscription again for a resource it held one for;
+- the server answers again after a short loss of contact, when the client reads
+  every subscribed resource.
+
+A DERControlList or DefaultDERControl is read for its own program; a
+DERProgramList, FunctionSetAssignmentsList, EndDeviceList or tariff list by the
+poll that covers it. A longer loss of contact starts a full rediscovery
+instead, which reads everything.
+
 On shutdown the client DELETEs its subscriptions, all at once, and waits at
 most 2 s for the answers (`CsipClient.shutdown(subscription_cancel_timeout=...)`);
 a subscription the server has not confirmed by then stays on the server. The
@@ -473,6 +488,29 @@ only modes.
 
 A default that names no control mode is not applied to a device while an event
 is active on it.
+
+## Modes nothing governs
+
+When an event ends and no default names a mode the event set, the client
+withdraws the mode, connect and energize included. The CSIP implementation
+guide (§4.4.2) has a DER "revert to a default control setting specified by
+interconnection tariffs, the utility Interconnection Handbook or as specified
+by the last DefaultDERControl" when no scheduled control is in force. A device
+an event disconnected therefore goes back to its own configured connection
+setting when the event ends, rather than staying disconnected until a later
+control reconnects it.
+
+When the server removes a value from a DefaultDERControl, or stops serving the
+default, the client stops applying that value as soon as it reads the change.
+IEEE 2030.5-2023 Table 31 status 6 covers "the executing DefaultDERControl value
+has been removed". The mode goes to the default of the next program that names
+it, or is withdrawn when none does. A mode an active event holds is left to the
+event. The client answers the removal with status 6, naming the removed modes
+in `modesResponded`, when the default's `responseRequired` asks for specific
+responses (bit 1) and it names a `replyTo`. A default that could not be read is
+kept as it was, so a failed read removes nothing. The client compares each
+default with the one it read on the previous pass, so a value removed while the
+client was stopped is not detected.
 
 ## A control the device cannot apply
 

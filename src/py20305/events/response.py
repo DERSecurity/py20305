@@ -24,8 +24,13 @@ from py20305.connectors.control_errors import (
     OptOutError,
 )
 from py20305.models.sep.sep import (
+    DefaultDercontrol1,
+    DefaultDercontrolResponse,
+    DefaultDercontrolType,
     Dercontrol1,
+    DercontrolBase,
     DercontrolResponse,
+    DercontrolType2,
     MRidtype,
     PriceResponse,
     TimeTariffInterval1,
@@ -455,6 +460,95 @@ async def post_der_response(
         # pruned -- so a claim released only on Exception would survive a
         # shutdown and silence this response for the life of the process.
         # Cancellation still propagates; only the claim is given back.
+        if not sent:
+            tracker.release(mrid, code, lfdi)
+
+
+async def post_default_response(
+    http: Sep2Client,
+    dderc: DefaultDercontrol1,
+    code: ResponseCode,
+    lfdi: bytes,
+    tracker: ResponseTracker,
+    *,
+    modes: DercontrolBase,
+    now_ts: int | None = None,
+    supported_modes2: int | None = None,
+) -> None:
+    """Post a DefaultDERControlResponse for ``dderc`` to its replyTo.
+
+    ``modes`` holds the DERControl Modes the response applies to: a
+    DERControlBase with only those elements set. Skipped when the default's
+    responseRequired does not ask for ``code``, when it names no replyTo, and
+    when this (mRID, code, LFDI) was already answered.
+    """
+    mrid = dderc.m_rid.value
+    if not response_required_allows(dderc.response_required, code):
+        logger.debug(
+            "responseRequired=%s does not request %s; skipping default response mrid=%s",
+            (dderc.response_required or b"\x00").hex(),
+            code.name,
+            mrid.hex()[:8],
+        )
+        return
+    path = dderc.reply_to
+    if not path:
+        logger.debug(
+            "No replyTo on default control mrid=%s; skipping %s response",
+            mrid.hex()[:8],
+            code.name,
+        )
+        return
+    if not await tracker.reserve(mrid, code, lfdi):
+        logger.debug("Skipping duplicate default response mrid=%s code=%s", mrid.hex(), code.name)
+        return
+
+    sent = False
+    try:
+        now_ts = now_ts if now_ts is not None else int(time.time())
+        profile = http.profile
+        modes2 = (
+            build_modes_responded2(modes, profile.mask_modes2(supported_modes2 or 0))
+            if profile.sends_modes_responded2
+            else None
+        )
+        response = DefaultDercontrolResponse(
+            end_device_lfdi=lfdi,
+            status=code.value,
+            subject=MRidtype(value=mrid),
+            created_date_time=TimeType(value=now_ts),
+            # The removal concerns DERControl Modes; no DefaultDERControl
+            # setting (setGradW and the enter-service settings) is reported.
+            defaults_responded=DefaultDercontrolType(value=b"\x00\x00\x00\x00"),
+            modes_responded=build_modes_responded(modes),
+            modes_responded2=modes2
+            if modes2 is not None
+            else DercontrolType2(value=b"\x00\x00\x00\x00"),
+        )
+        await http.post(path, response)
+        tracker.mark_sent(mrid, code, lfdi, now_ts)
+        sent = True
+        tracker.notify(mrid, code, lfdi, now_ts)
+        logger.info(
+            "Default response posted: mrid=%s lfdi=%s %s -> %s",
+            mrid.hex()[:8],
+            lfdi.hex()[:8].upper(),
+            code.name,
+            path,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to post default response mrid=%s code=%s",
+            mrid.hex()[:8],
+            code.name,
+            exc_info=True,
+        )
+        tracker.notify(
+            mrid, code, lfdi, int(time.time()) if now_ts is None else now_ts, error=str(exc)
+        )
+    finally:
+        # Given back on any exit that did not post, including cancellation, so
+        # a later pass can answer the removal.
         if not sent:
             tracker.release(mrid, code, lfdi)
 

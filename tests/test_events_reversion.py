@@ -1,0 +1,458 @@
+"""A mode no event or default governs reverts to the device's own setting.
+
+IEEE 2030.5-2023 §10.10.4.2.1 manages a mode with no active DERControl by the
+DefaultDERControl of the highest-priority program that names it. The CSIP
+implementation guide §4.4.2 settles the case where no default names it: "In the
+absence of scheduled controls, DERs SHALL revert to a default control setting
+specified by interconnection tariffs, the utility Interconnection Handbook or as
+specified by the last DefaultDERControl."
+
+These tests pin two consequences:
+
+- An event's modes are withdrawn when it ends and no default names them,
+  connect and energize included, so a device an event disconnected does not
+  stay disconnected.
+- A value the server removes from a DefaultDERControl stops at once: the mode
+  falls to the next program's default that names it, or is withdrawn. The
+  removal is answered with Table 31 status 6 when the default's
+  responseRequired asks for it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from py20305.client.state import DerProgramState, DiscoveredState, EndDeviceState
+from py20305.connectors.base import BaseConnector
+from py20305.connectors.dispatcher import ConnectorDispatcher
+from py20305.events.processor import EventProcessor
+from py20305.events.response import ResponseCode
+from py20305.models.sep.sep import (
+    DateTimeInterval,
+    DefaultDercontrol,
+    DefaultDercontrolResponse,
+    Dercontrol1,
+    DercontrolBase,
+    Derprogram1,
+    EndDevice1,
+    EventStatus,
+    MRidtype,
+    PerCentControlType,
+    PrimacyType,
+    Sfditype,
+    SignedPerCentControlType,
+    TimeType,
+)
+from py20305.server_profile import Edition, ServerProfile
+
+LFDI = "aa" * 20
+DEVICE = "/edev/1"
+
+
+class _Recorder(BaseConnector):
+    """Record every connect, energize, fixed-W and max-W call, in order."""
+
+    connector_name = "recorder"
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def update_op_mod_connect(self, params):
+        self.calls.append(("connect", dict(params)))
+
+    async def update_op_mod_energize(self, params):
+        self.calls.append(("energize", dict(params)))
+
+    async def update_op_mod_fixed_w(self, params):
+        self.calls.append(("fixed_w", dict(params)))
+
+    async def update_op_mod_max_lim_w(self, params):
+        self.calls.append(("max_lim_w", dict(params)))
+
+    def of(self, name: str) -> list[dict[str, Any]]:
+        return [params for called, params in self.calls if called == name]
+
+
+def _dispatcher(connector: BaseConnector) -> ConnectorDispatcher:
+    registry = Mock()
+
+    def get_connector(key: str):
+        if key.lower() != LFDI:
+            return None
+        proxy = Mock()
+        proxy.aresolve = AsyncMock(return_value=connector)
+        return proxy
+
+    registry.get_connector.side_effect = get_connector
+    return ConnectorDispatcher(registry, lfdi_resolver=lambda _href: LFDI)
+
+
+def _control(base: DercontrolBase, *, status: int = 0) -> Dercontrol1:
+    now = int(time.time())
+    return Dercontrol1(
+        m_rid=MRidtype(value=b"\x01" * 16),
+        creation_time=TimeType(value=now - 20),
+        event_status=EventStatus(
+            current_status=status, date_time=TimeType(value=now), potentially_superseded=False
+        ),
+        interval=DateTimeInterval(duration=3600, start=TimeType(value=now - 10)),
+        dercontrol_base=base,
+        response_required=b"\x07",
+        reply_to="/rsps/0/rsp",
+    )
+
+
+def _default(
+    base: DercontrolBase,
+    *,
+    mrid: bytes = b"\x20" * 16,
+    response_required: bytes | None = None,
+    reply_to: str | None = None,
+) -> DefaultDercontrol:
+    extra: dict[str, Any] = {}
+    if response_required is not None:
+        extra["response_required"] = response_required
+    if reply_to is not None:
+        extra["reply_to"] = reply_to
+    return DefaultDercontrol(m_rid=MRidtype(value=mrid), dercontrol_base=base, **extra)
+
+
+def _program(
+    href: str, primacy: int, default: DefaultDercontrol | None, controls: list[Dercontrol1]
+) -> DerProgramState:
+    return DerProgramState(
+        program=Derprogram1(
+            m_rid=MRidtype(value=href.encode().ljust(16, b"\x00")[:16]),
+            primacy=PrimacyType(value=primacy),
+        ),
+        href=href,
+        primacy=primacy,
+        default_dercontrol=default,
+        der_controls=controls,
+        der_controls_complete=True,
+    )
+
+
+def _state(*programs: DerProgramState) -> DiscoveredState:
+    state = DiscoveredState()
+    for program in programs:
+        state.der_programs[program.href] = program
+        state.device_mapping.add(program.href, DEVICE)
+    state.end_devices[DEVICE] = EndDeviceState(
+        device=EndDevice1(
+            m_rid=MRidtype(value=b"\x30" * 16),
+            s_fdi=Sfditype(value=0),
+            changed_time=TimeType(value=0),
+        ),
+        href=DEVICE,
+        lfdi=bytes.fromhex(LFDI),
+    )
+    return state
+
+
+def _http() -> AsyncMock:
+    http = AsyncMock()
+    http.profile = ServerProfile(base=Edition.E2023)
+    http.post = AsyncMock(return_value=None)
+    return http
+
+
+def _processor(state: DiscoveredState, connector: BaseConnector, http: AsyncMock) -> EventProcessor:
+    return EventProcessor(http, state, _dispatcher(connector), asyncio.Event())
+
+
+class TestEventEndWithdrawsConnect:
+    @pytest.mark.asyncio
+    async def test_withdrawing_connect_and_energize_reaches_the_connector(self) -> None:
+        connector = _Recorder()
+        dispatcher = _dispatcher(connector)
+
+        await dispatcher.disable_modes(DEVICE, frozenset({"op_mod_connect", "op_mod_energize"}))
+
+        assert connector.of("connect") == [{"enabled": False}]
+        assert connector.of("energize") == [{"enabled": False}]
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_disconnect_event_with_no_default_withdraws_connect(self) -> None:
+        connector = _Recorder()
+        program = _program("/derp/1", 0, None, [_control(DercontrolBase(op_mod_connect=False))])
+        processor = _processor(_state(program), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        assert connector.of("connect") == [{"enabled": True, "value": False}]
+
+        program.der_controls = [_control(DercontrolBase(op_mod_connect=False), status=2)]
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert connector.of("connect")[-1] == {"enabled": False}
+
+    @pytest.mark.asyncio
+    async def test_a_default_naming_connect_governs_instead_of_a_withdrawal(self) -> None:
+        connector = _Recorder()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_connect=True)),
+            [_control(DercontrolBase(op_mod_connect=False))],
+        )
+        processor = _processor(_state(program), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        program.der_controls = [_control(DercontrolBase(op_mod_connect=False), status=2)]
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert connector.of("connect")[-1] == {"enabled": True, "value": True}
+        assert {"enabled": False} not in connector.of("connect")
+
+
+def _responses(http: AsyncMock) -> list[DefaultDercontrolResponse]:
+    return [
+        call.args[1]
+        for call in http.post.await_args_list
+        if isinstance(call.args[1], DefaultDercontrolResponse)
+    ]
+
+
+class TestRemovedDefaultValue:
+    @pytest.mark.asyncio
+    async def test_a_value_removed_from_the_default_is_withdrawn_at_once(self) -> None:
+        connector = _Recorder()
+        default = _default(
+            DercontrolBase(
+                op_mod_fixed_w=SignedPerCentControlType(value=2500),
+                op_mod_max_lim_w=PerCentControlType(value=8000),
+            )
+        )
+        program = _program("/derp/1", 0, default, [])
+        processor = _processor(_state(program), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        assert connector.of("fixed_w")[-1]["enabled"] is True
+
+        program.default_dercontrol = _default(
+            DercontrolBase(op_mod_max_lim_w=PerCentControlType(value=8000))
+        )
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert connector.of("fixed_w")[-1] == {"enabled": False}
+        assert {"enabled": False} not in connector.of("max_lim_w")
+
+    @pytest.mark.asyncio
+    async def test_a_removed_default_withdraws_every_mode_it_applied(self) -> None:
+        connector = _Recorder()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [],
+        )
+        processor = _processor(_state(program), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        program.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert connector.of("fixed_w")[-1] == {"enabled": False}
+
+    @pytest.mark.asyncio
+    async def test_a_default_that_could_not_be_read_releases_nothing(self) -> None:
+        connector = _Recorder()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [],
+        )
+        processor = _processor(_state(program), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        # A rediscovery rebuilt the program and the default did not parse.
+        program.default_dercontrol = None
+        program.default_dercontrol_unread = True
+        await processor.process_controls("/derp/1")
+        assert {"enabled": False} not in connector.of("fixed_w")
+
+        # The next read succeeds with the same default: still nothing released.
+        program.default_dercontrol = _default(
+            DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))
+        )
+        program.default_dercontrol_unread = False
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert {"enabled": False} not in connector.of("fixed_w")
+
+    @pytest.mark.asyncio
+    async def test_a_removed_value_falls_to_the_next_programs_default(self) -> None:
+        connector = _Recorder()
+        first = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [],
+        )
+        second = _program(
+            "/derp/2",
+            1,
+            _default(
+                DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=4000)),
+                mrid=b"\x21" * 16,
+            ),
+            [],
+        )
+        processor = _processor(_state(first, second), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        await processor.process_controls("/derp/2")
+        assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 2500}
+
+        first.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 4000}
+        assert {"enabled": False} not in connector.of("fixed_w")
+
+    @pytest.mark.asyncio
+    async def test_a_value_an_event_holds_is_left_to_the_event(self) -> None:
+        connector = _Recorder()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [],
+        )
+        processor = _processor(_state(program), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        program.der_controls = [
+            _control(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=6000)))
+        ]
+        await processor.process_controls("/derp/1")
+        assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 6000}
+
+        program.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+
+        assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 6000}
+        await processor.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_the_removal_is_answered_cancelled_when_asked_for(self) -> None:
+        connector = _Recorder()
+        http = _http()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(
+                DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500)),
+                # Bit 1, specific responses: Table 31 puts status 6 under it.
+                response_required=b"\x02",
+                reply_to="/rsps/1/rsp",
+            ),
+            [],
+        )
+        processor = _processor(_state(program), connector, http)
+
+        await processor.process_controls("/derp/1")
+        program.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        responses = _responses(http)
+        assert [r.status for r in responses] == [ResponseCode.CANCELLED.value]
+        assert responses[0].subject.value == b"\x20" * 16
+        assert responses[0].end_device_lfdi == bytes.fromhex(LFDI)
+        assert http.post.await_args_list[-1].args[0] == "/rsps/1/rsp"
+
+    @pytest.mark.asyncio
+    async def test_the_removal_is_not_answered_without_response_required(self) -> None:
+        connector = _Recorder()
+        http = _http()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(
+                DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500)),
+                reply_to="/rsps/1/rsp",
+            ),
+            [],
+        )
+        processor = _processor(_state(program), connector, http)
+
+        await processor.process_controls("/derp/1")
+        program.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert _responses(http) == []
+
+    @pytest.mark.asyncio
+    async def test_an_unchanged_default_is_not_withdrawn_or_answered(self) -> None:
+        connector = _Recorder()
+        http = _http()
+        default = _default(
+            DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500)),
+            response_required=b"\x02",
+            reply_to="/rsps/1/rsp",
+        )
+        program = _program("/derp/1", 0, default, [])
+        processor = _processor(_state(program), connector, http)
+
+        await processor.process_controls("/derp/1")
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert {"enabled": False} not in connector.of("fixed_w")
+        assert _responses(http) == []
+
+
+class TestDefaultReadFailure:
+    @pytest.mark.asyncio
+    async def test_discovery_marks_a_default_that_did_not_parse(self) -> None:
+        from py20305.client.discovery import _discover_program
+        from py20305.client.errors import Sep2PayloadError
+        from py20305.models.sep.sep import DefaultDercontrolLink
+
+        client = AsyncMock()
+        client.get = AsyncMock(
+            side_effect=Sep2PayloadError("bad xml", path="/derp/1/dderc", body_length=9)
+        )
+        program = Derprogram1(
+            m_rid=MRidtype(value=b"\x10" * 16),
+            primacy=PrimacyType(value=0),
+            default_dercontrol_link=DefaultDercontrolLink(href="/derp/1/dderc"),
+        )
+
+        state = await _discover_program(client, program, "/derp/1")
+
+        assert state.default_dercontrol is None
+        assert state.default_dercontrol_unread is True
+
+    @pytest.mark.asyncio
+    async def test_discovery_leaves_an_absent_default_read(self) -> None:
+        from py20305.client.discovery import _discover_program
+        from py20305.client.errors import Sep2ProtocolError
+        from py20305.models.sep.sep import DefaultDercontrolLink
+
+        client = AsyncMock()
+        client.get = AsyncMock(side_effect=Sep2ProtocolError("gone", status_code=404))
+        program = Derprogram1(
+            m_rid=MRidtype(value=b"\x10" * 16),
+            primacy=PrimacyType(value=0),
+            default_dercontrol_link=DefaultDercontrolLink(href="/derp/1/dderc"),
+        )
+
+        state = await _discover_program(client, program, "/derp/1")
+
+        assert state.default_dercontrol is None
+        assert state.default_dercontrol_unread is False
