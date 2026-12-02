@@ -91,7 +91,13 @@ class _AdoptRequest(_Point):
 
 class _TripModel:
     def __init__(
-        self, model_id: int, *, ena: int = 0, npt: int = 8, missing: tuple[str, ...] = ()
+        self,
+        model_id: int,
+        *,
+        ena: int = 0,
+        npt: int = 8,
+        missing: tuple[str, ...] = (),
+        curve_sets: int = 2,
     ) -> None:
         self.level_point = "V" if model_id in (707, 708) else "Hz"
         self.Ena = _Point(ena)
@@ -99,10 +105,7 @@ class _TripModel:
         self.AdptCrvReq = _AdoptRequest(self)
         setattr(self, f"{self.level_point}_SF", _Point(-1))
         self.Tms_SF = _Point(-2)
-        self.Crv = [
-            _CurveSet(self.level_point, npt, missing),
-            _CurveSet(self.level_point, npt, missing),
-        ]
+        self.Crv = [_CurveSet(self.level_point, npt, missing) for _ in range(curve_sets)]
 
     def read(self) -> None:
         pass
@@ -340,6 +343,44 @@ async def test_a_frequency_curve_is_written_to_the_hz_points() -> None:
     assert lf_model.Ena.value == 1
 
 
+async def test_a_frequency_level_beyond_the_uint16_range_is_written_to_the_uint32_point() -> None:
+    """Models 709 and 710 hold Hz in a uint32: 50 Hz at Hz_SF -4 is 500000."""
+    lf_model = _TripModel(709)
+    lf_model.Hz_SF.value = -4
+    core = _core({709: lf_model})
+
+    await _apply(core, convert.Controls(), "opModLFRTMustTrip", _curve([(16, 5000)]))
+
+    assert _flat(lf_model.active("MustTrip")) == pytest.approx([50.0, 0.16])
+
+
+async def test_the_curve_is_staged_in_the_first_writable_curve_set() -> None:
+    hv_model = _TripModel(708, curve_sets=3)
+    hv_model.Crv[1].ReadOnly.value = 1
+    core = _core({708: hv_model})
+
+    await _apply(core, convert.Controls(), "opModHVRTMustTrip", _HV_MUST_TRIP)
+
+    assert hv_model.Crv[1].writes == 0
+    assert hv_model.Crv[2].writes == 1
+    assert hv_model.AdptCrvReq.value == 3
+    assert _flat(hv_model.active("MustTrip")) == pytest.approx(_flat(_HV_MUST_TRIP_POINTS))
+
+
+async def test_the_devices_settings_are_restored_through_the_writable_curve_set() -> None:
+    hv_model = _TripModel(708, curve_sets=3)
+    hv_model.Crv[1].ReadOnly.value = 1
+    hv_model.set_active("MustTrip", _OWN_HV_MUST_TRIP)
+    core = _core({708: hv_model})
+    controls = convert.Controls()
+    await _apply(core, controls, "opModHVRTMustTrip", _HV_MUST_TRIP)
+
+    await _apply(core, controls, "opModHVRTMustTrip", None)
+
+    assert hv_model.Crv[1].writes == 0
+    assert hv_model.active("MustTrip") == _OWN_HV_MUST_TRIP
+
+
 async def test_a_device_without_the_trip_model_declines_the_control() -> None:
     core = _core({})
 
@@ -537,6 +578,16 @@ def test_ride_through_bits_are_cleared_for_curves_the_device_does_not_have() -> 
 
     # Only opModHVRTMomentaryCessation (13) and opModHVRTMustTrip (14) remain.
     assert values["modesEnabled"] == (1 << 13) | (1 << 14)
+
+
+def test_ride_through_bits_are_kept_when_a_later_curve_set_is_writable() -> None:
+    hv_model = _TripModel(708, curve_sets=3)
+    hv_model.Crv[1].ReadOnly.value = 1
+    connector = _connector_over({708: hv_model})
+
+    values = connector._without_missing_trip_curves({"modesSupported": 1 << 14}, "modesSupported")
+
+    assert values["modesSupported"] == 1 << 14
 
 
 def test_ride_through_bits_are_cleared_when_the_curve_set_is_read_only() -> None:

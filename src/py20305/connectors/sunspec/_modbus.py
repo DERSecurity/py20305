@@ -202,22 +202,23 @@ _DEPT_REF_VA_MAX_PCT = 3
 #: leaves the curve points unadjusted.
 _VREF_UNADJUSTED_PCT = 100.0
 
-#: The SunSpec trip models: each one's function name, the point that holds a
-#: curve point's level, and that point's scale factor. Models 707 and 708 give
-#: the level as a percent of nominal voltage, 709 and 710 in hertz.
-_TRIP_MODELS: dict[int, tuple[str, str, str]] = {
-    707: ("Low Voltage Trip", "V", "V_SF"),
-    708: ("High Voltage Trip", "V", "V_SF"),
-    709: ("Low Frequency Trip", "Hz", "Hz_SF"),
-    710: ("High Frequency Trip", "Hz", "Hz_SF"),
-}
-#: The curves of one trip curve set.
-_TRIP_CURVES: tuple[str, ...] = ("MustTrip", "MayTrip", "MomCess")
 #: Inclusive upper bounds on the raw value a trip curve point may hold. SunSpec
 #: reserves 0xFFFF and 0xFFFFFFFF as "not implemented", so a value that encodes
 #: to one of them would read back as no value at all.
 _U16_WRITABLE_MAX = 0xFFFE
 _U32_WRITABLE_MAX = 0xFFFFFFFE
+#: The SunSpec trip models: each one's function name, the point that holds a
+#: curve point's level, that point's scale factor, and the largest raw value it
+#: holds. Models 707 and 708 give the level as a percent of nominal voltage in a
+#: uint16, 709 and 710 in hertz in a uint32.
+_TRIP_MODELS: dict[int, tuple[str, str, str, int]] = {
+    707: ("Low Voltage Trip", "V", "V_SF", _U16_WRITABLE_MAX),
+    708: ("High Voltage Trip", "V", "V_SF", _U16_WRITABLE_MAX),
+    709: ("Low Frequency Trip", "Hz", "Hz_SF", _U32_WRITABLE_MAX),
+    710: ("High Frequency Trip", "Hz", "Hz_SF", _U32_WRITABLE_MAX),
+}
+#: The curves of one trip curve set.
+_TRIP_CURVES: tuple[str, ...] = ("MustTrip", "MayTrip", "MomCess")
 
 
 def _resolve_point(model: Any, dotted: str) -> Any:
@@ -436,12 +437,13 @@ def _scale_factor(model: Any, name: str) -> int:
 
 
 def _trip_points(
-    curve: dict[str, list[float]], level_scale: int, tms_scale: int, label: str
+    curve: dict[str, list[float]], level_scale: int, level_max: int, tms_scale: int, label: str
 ) -> list[tuple[float, float]]:
     """Return a ride-through curve's (level, seconds) points, or raise if one cannot be written.
 
-    The level is a ``uint16`` scaled by ``level_scale`` and the duration a
-    ``uint32`` scaled by ``tms_scale`` (SunSpec models 707 to 710). A negative,
+    The level is scaled by ``level_scale`` and must encode to at most
+    ``level_max``; the duration is a ``uint32`` scaled by ``tms_scale`` (SunSpec
+    models 707 to 710). A negative,
     non-finite or oversized value is refused before anything is written, so the
     control is rejected rather than partly staged.
     """
@@ -451,11 +453,23 @@ def _trip_points(
         raise ConnectorValueError(f"{label} curve has no points to write")
     return [
         (
-            _register_value(level, level_scale, _U16_WRITABLE_MAX, label, "level"),
+            _register_value(level, level_scale, level_max, label, "level"),
             _register_value(tms, tms_scale, _U32_WRITABLE_MAX, label, "duration"),
         )
         for level, tms in zip(levels, seconds, strict=True)
     ]
+
+
+def _staging_curve_set(curve_sets: Any) -> int | None:
+    """Return the index of the first writable curve set after curve 1, or None.
+
+    Curve 1 is the set in force, so a curve is staged in a later set and adopted
+    from there. A set whose ``ReadOnly`` point reads 1 cannot be written.
+    """
+    for index in range(1, len(curve_sets)):
+        if curve_sets[index].ReadOnly.value != 1:
+            return index
+    return None
 
 
 def _require_trip_capacity(group: Any, points: list[tuple[float, float]], label: str) -> None:
@@ -751,10 +765,11 @@ class SunSpecModbusConnector:
             if not instances:
                 continue
             curve_sets = instances[0].Crv
-            if len(curve_sets) < 2 or curve_sets[1].ReadOnly.value == 1:
+            index = _staging_curve_set(curve_sets)
+            if index is None:
                 continue
             for name in _TRIP_CURVES:
-                if getattr(curve_sets[1], name).ActPt.value is not None:
+                if getattr(curve_sets[index], name).ActPt.value is not None:
                     supported.add((model_id, name))
         return supported
 
@@ -1321,9 +1336,10 @@ class SunSpecModbusConnector:
         curve no control sets. The three curves share one curve set, so they are
         written together: a curve no control sets keeps the device's own points,
         and a curve the device does not implement is not written. The set is
-        staged in curve 2 and adopted before ``Ena`` is raised, so a refused write
-        leaves the function as it was. When no control sets any curve, the
-        device's own curves and ``Ena`` are written back.
+        staged in the first writable curve set after curve 1 and adopted before
+        ``Ena`` is raised, so a refused write leaves the function as it was. When
+        no control sets any curve, the device's own curves and ``Ena`` are written
+        back.
 
         A device without the model, with no curve set to stage a curve in, or
         without the curve a control sets declines the control (IEEE 2030.5
@@ -1331,7 +1347,7 @@ class SunSpecModbusConnector:
         """
         model_id: int = params["model"]
         element: str = params["element"]
-        label, level_point, level_sf = _TRIP_MODELS[model_id]
+        label, level_point, level_sf, level_max = _TRIP_MODELS[model_id]
         wanted = {name: curve for name, curve in params["curves"].items() if curve is not None}
         if not wanted:
             self._restore_trip(model_id)
@@ -1341,12 +1357,13 @@ class SunSpecModbusConnector:
                 element, f"the device has no SunSpec model {model_id} ({label})"
             )
         model = self._get_model(model_id)
-        if len(model.Crv) < 2 or model.Crv[1].ReadOnly.value == 1:
+        index = _staging_curve_set(model.Crv)
+        if index is None:
             self._control_unsupported(
                 element,
                 f"model {model_id} ({label}) has no writable curve set to stage a curve in",
             )
-        staged = model.Crv[1]
+        staged = model.Crv[index]
         for name in wanted:
             if getattr(staged, name).ActPt.value is None:
                 self._control_unsupported(
@@ -1355,7 +1372,7 @@ class SunSpecModbusConnector:
         level_scale = _scale_factor(model, level_sf)
         tms_scale = _scale_factor(model, "Tms_SF")
         points = {
-            name: _trip_points(curve, level_scale, tms_scale, f"{element} {name}")
+            name: _trip_points(curve, level_scale, level_max, tms_scale, f"{element} {name}")
             for name, curve in wanted.items()
         }
         saved = self._trip_baseline.get(model_id) or self._read_trip_settings(model, level_point)
@@ -1371,7 +1388,7 @@ class SunSpecModbusConnector:
             if curve_points is not None:
                 self._stage_trip_curve(getattr(staged, name), curve_points, level_point)
         staged.write()
-        self._adopt_curve(model)
+        self._adopt_curve(model, index + 1)
         self._update_enable(model.Ena, 1, label)
 
     def _restore_trip(self, model_id: int) -> None:
@@ -1382,16 +1399,22 @@ class SunSpecModbusConnector:
         saved = self._trip_baseline.get(model_id)
         if saved is None:
             return
-        label, level_point, _level_sf = _TRIP_MODELS[model_id]
+        label, level_point, _level_sf, _level_max = _TRIP_MODELS[model_id]
         ena, own = saved
         model = self._get_model(model_id)
-        staged = model.Crv[1]
+        index = _staging_curve_set(model.Crv)
+        if index is None:
+            raise ConnectorWriteError(
+                f"model {model_id} ({label}) has no writable curve set to restore the "
+                f"device's own curves through"
+            )
+        staged = model.Crv[index]
         for name in _TRIP_CURVES:
             curve_points = own[name]
             if curve_points is not None:
                 self._stage_trip_curve(getattr(staged, name), curve_points, level_point)
         staged.write()
-        self._adopt_curve(model)
+        self._adopt_curve(model, index + 1)
         if ena is not None:
             self._update_enable(model.Ena, ena, label)
         del self._trip_baseline[model_id]
