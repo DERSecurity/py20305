@@ -551,3 +551,27 @@ class TestTimeRouteWithFsaOnlyTime:
 
         assert r.status_code == 200
         assert r.text == "1030"
+
+
+class TestRouteDocumentation:
+    """The route text is what an application's API documentation page shows."""
+
+    @staticmethod
+    def _operations() -> list[dict[str, str]]:
+        spec = _make_test_app(None).openapi()
+        return [op for path in spec["paths"].values() for op in path.values()]
+
+    def test_every_route_has_a_written_summary(self) -> None:
+        routes = create_client_router(service_getter=lambda: None).routes
+        missing = [route.path for route in routes if not getattr(route, "summary", None)]
+        assert missing == []
+
+    def test_route_text_describes_the_api_not_a_particular_console(self) -> None:
+        console_words = ("dashboard", "button", "banner", "click", " tab", "management ui")
+        found = [
+            (op["summary"], word)
+            for op in self._operations()
+            for word in console_words
+            if word in (op["summary"] + " " + op.get("description", "")).lower()
+        ]
+        assert found == []

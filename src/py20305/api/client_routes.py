@@ -44,14 +44,14 @@ def create_client_router(
     # Status and State
     # -----------------------------------------------------------------
 
-    @router.get("/status")
+    @router.get("/status", summary="Get the client status")
     async def get_status(request: Request) -> dict[str, Any]:
-        """Return current client status.
+        """Return the client's status.
 
-        Includes an upstream ``connection`` block (phase / detail / attempts /
-        retry_in_seconds) when the client is running, so the dashboard can
-        show a "disconnected, retrying" banner while the management API stays
-        up during a connection failure.
+        While the client is running, the ``connection`` block reports its
+        connection to the IEEE 2030.5 server: ``phase``, ``detail``,
+        ``attempts`` and ``retry_in_seconds``. The management API keeps
+        answering while that connection is down.
         """
         service = service_getter()
         status: dict[str, Any] = (
@@ -95,7 +95,7 @@ def create_client_router(
     @router.get(
         "/time",
         response_model=None,
-        summary="Head-end time, corrected for local clock drift",
+        summary="Get the server time, corrected for local clock drift",
         responses={
             200: {
                 "description": (
@@ -143,21 +143,20 @@ def create_client_router(
             ),
         ),
     ) -> Response:
-        """Return the current time as reported by the head-end.
+        """Return the current time as the IEEE 2030.5 server reports it.
 
-        Answers "what time is it really" for a client whose own clock cannot be
-        trusted -- the ordinary case for a field device on a network where the
-        head-end is the only reachable host and NTP is not available.
+        Use this on a device whose own clock cannot be trusted, for example on a
+        network where the server is the only reachable host and NTP is not
+        available.
 
-        The ``format=text`` variant returns the epoch seconds and nothing else,
-        with no JSON to walk, because the consumers that need this most are
-        often the ones least equipped to parse a document.
+        ``format=text`` returns only the epoch seconds, as a bare integer.
 
-        Availability is carried by the status code as well as the body, so a
-        consumer that checks only the code cannot mistake an unsynchronized
-        reading for a synchronized one: 503 means no Time resource has been
-        observed, and no bare integer is emitted on that path.
+        503 means the client has not yet read the server's Time resource. The
+        text variant then returns no integer, so a caller that checks only the
+        status code cannot mistake an unsynchronized reading for a synchronized
+        one.
         """
+        # The text variant serves consumers that cannot easily parse JSON.
         # Media types are case-insensitive (RFC 9110 8.3.1), so `Text/Plain`
         # selects the text variant exactly as `text/plain` does.
         accept = request.headers.get("accept", "").lower()
@@ -182,9 +181,9 @@ def create_client_router(
     # Devices
     # -----------------------------------------------------------------
 
-    @router.get("/devices")
+    @router.get("/devices", summary="List the discovered end devices")
     async def get_devices() -> dict[str, Any]:
-        """Return list of discovered devices."""
+        """Return the EndDevices the client discovered on the server."""
         service = service_getter()
         if service is None:
             return {"devices": []}
@@ -194,9 +193,14 @@ def create_client_router(
     # Controls
     # -----------------------------------------------------------------
 
-    @router.get("/derc_controls")
+    @router.get("/derc_controls", summary="Get the default and current DER controls")
     async def get_derc_controls() -> dict[str, Any]:
-        """Return DER control information."""
+        """Return each program's DefaultDERControl and the active and scheduled DERControls.
+
+        ``dderc_dict`` and ``default_controls`` hold the DefaultDERControls, keyed
+        by program id and by program href. ``active_events`` and
+        ``scheduled_events`` are keyed by the control's mRID in hex.
+        """
         service = service_getter()
         if service is None:
             return {
@@ -209,9 +213,13 @@ def create_client_router(
             }
         return service.get_derc_controls()
 
-    @router.get("/events")
+    @router.get("/events", summary="List DER control events by state")
     async def get_events() -> dict[str, Any]:
-        """Return DER control events."""
+        """Return the DERControl events the client knows, grouped by state.
+
+        The groups are ``active``, ``scheduled``, ``completed``, ``cancelled``
+        and ``superseded``, each keyed by the event's mRID in hex.
+        """
         service = service_getter()
         if service is None:
             return {
@@ -225,7 +233,7 @@ def create_client_router(
             }
         return service.get_events()
 
-    @router.get("/responses")
+    @router.get("/responses", summary="List the responses posted to the server")
     async def get_responses() -> dict[str, Any]:
         """Return all posted DER responses, grouped by mRID."""
         service = service_getter()
@@ -239,13 +247,13 @@ def create_client_router(
     # Plain functions, not coroutines: FastAPI runs them in its thread pool, so
     # a history read never holds up the event loop that applies controls.
 
-    @router.get("/history")
+    @router.get("/history", summary="Get the operations history status")
     def get_history_status() -> dict[str, Any]:
         """Return which parts of the operations history are on, and their size."""
         service = service_getter()
         return {"enabled": False} if service is None else service.get_history_status()
 
-    @router.get("/history/events")
+    @router.get("/history/events", summary="List event summaries in a time window")
     def get_history_events(
         since: float | None = Query(None, description="Epoch seconds; window start."),
         until: float | None = Query(None, description="Epoch seconds; window end."),
@@ -260,7 +268,9 @@ def create_client_router(
             since=since, until=until, program_href=program_href, limit=limit
         )
 
-    @router.get("/history/events/{event_mrid}", response_model=None)
+    @router.get(
+        "/history/events/{event_mrid}", response_model=None, summary="Get one event's history"
+    )
     def get_history_event(event_mrid: str) -> dict[str, Any] | JSONResponse:
         """Return an event's summary, audit records, responses and device writes."""
         service = service_getter()
@@ -271,7 +281,7 @@ def create_client_router(
             return JSONResponse(status_code=404, content={"detail": "No history for this event"})
         return body
 
-    @router.get("/history/writes")
+    @router.get("/history/writes", summary="List device writes")
     def get_history_writes(
         event_mrid: str | None = Query(None, description="Writes this event applied or caused."),
         lfdi: str | None = Query(None),
@@ -293,7 +303,7 @@ def create_client_router(
             limit=limit,
         )
 
-    @router.get("/history/intervals")
+    @router.get("/history/intervals", summary="List measured intervals")
     def get_history_intervals(
         lfdi: str | None = Query(None),
         since: float | None = Query(None),
@@ -311,7 +321,7 @@ def create_client_router(
             lfdi=lfdi, since=since, until=until, limit=limit, series=series
         )
 
-    @router.get("/history/baseline", response_model=None)
+    @router.get("/history/baseline", response_model=None, summary="Get a comparison-day baseline")
     def get_history_baseline(
         start: float = Query(..., description="Epoch seconds; start of the window."),
         end: float = Query(..., description="Epoch seconds; end of the window."),
@@ -344,7 +354,7 @@ def create_client_router(
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
 
-    @router.get("/tariffs")
+    @router.get("/tariffs", summary="List the tariff profiles and their prices")
     async def get_tariffs() -> dict[str, Any]:
         """Return discovered Pricing tariff profiles with per-interval prices."""
         service = service_getter()
@@ -352,9 +362,9 @@ def create_client_router(
             return {"profiles": []}
         return await service.get_tariffs()
 
-    @router.get("/programs")
+    @router.get("/programs", summary="List the discovered DER programs")
     async def get_programs() -> dict[str, Any]:
-        """Return DER programs."""
+        """Return the DERPrograms the client discovered, with their controls and curves."""
         service = service_getter()
         if service is None:
             return {"programs": []}
@@ -364,17 +374,25 @@ def create_client_router(
     # Log Events
     # -----------------------------------------------------------------
 
-    @router.get("/logevents")
+    @router.get("/logevents", summary="List the posted log events")
     async def get_log_events() -> dict[str, Any]:
-        """Return log events."""
+        """Return the LogEvents the client has posted to the server.
+
+        ``enabled`` is false when the client has no telemetry manager.
+        """
         service = service_getter()
         if service is None:
             return {"events": [], "enabled": False}
         return service.get_log_events()
 
-    @router.post("/logevents")
+    @router.post("/logevents", summary="Post a burst of log events")
     async def trigger_log_event(request: Request) -> dict[str, Any]:
-        """Trigger a LogEvent POST to the IEEE 2030.5 server."""
+        """Post a burst of LogEvents to the first device that has a LogEventList.
+
+        Used by the CSIP conformance test BASIC-027. Optional JSON body:
+        ``alarm_status`` (default 1) and ``details``. The burst runs in the
+        background, so the call returns before the events are posted.
+        """
         service = service_getter()
         if service is None:
             return {"status": "error", "detail": "not_connected"}
@@ -391,17 +409,21 @@ def create_client_router(
     # HTTP Message Logging / Redirect Probe
     # -----------------------------------------------------------------
 
-    @router.get("/httpmsg")
+    @router.get("/httpmsg", summary="Get the HTTP message logging state")
     async def get_http_messages() -> dict[str, Any]:
-        """Return HTTP message logging state."""
+        """Return whether HTTP message logging is on, when it changed, and the last probe result."""
         service = service_getter()
         if service is None:
             return {"enabled": False}
         return service.get_http_msg()
 
-    @router.post("/httpmsg")
+    @router.post("/httpmsg", summary="Turn HTTP message logging on or off")
     async def set_http_messages(request: Request) -> dict[str, Any]:
-        """Enable/disable HTTP message logging. Runs redirect probe when enabling."""
+        """Turn HTTP message logging on (``{"enabled": 1}``) or off (``{"enabled": 0}``).
+
+        Turning it on also probes the server's HTTP-to-HTTPS redirect and
+        returns the result under ``redirect_probe``.
+        """
         service = service_getter()
         if service is None:
             return {"status": "error", "detail": "not_connected"}
@@ -413,17 +435,22 @@ def create_client_router(
     # Certificates
     # -----------------------------------------------------------------
 
-    @router.get("/certtype")
+    @router.get("/certtype", summary="Get the client certificate type")
     async def get_cert_type() -> dict[str, Any]:
-        """Return certificate type information."""
+        """Return the client certificate type. The client always reports ``client``."""
         service = service_getter()
         if service is None:
             return {"cert_type": "client", "lfdi": None}
         return service.get_cert_type()
 
-    @router.post("/certtype")
+    @router.post("/certtype", summary="Switch the client certificate")
     async def set_cert_type(request: Request) -> dict[str, Any]:
-        """Set certificate type for COMM-004 testing."""
+        """Switch the client to another certificate and key, and start a new TLS session.
+
+        Used by the CSIP conformance test COMM-004. JSON body: ``cert_path`` and
+        ``key_path``, file paths on the client host. With either missing,
+        nothing changes.
+        """
         service = service_getter()
         if service is None:
             return {"status": "error", "detail": "not_connected"}
@@ -442,9 +469,9 @@ def create_client_router(
     # Diagnostics
     # -----------------------------------------------------------------
 
-    @router.get("/diagnostics/messages")
+    @router.get("/diagnostics/messages", summary="List diagnostic messages")
     async def get_diagnostic_messages(request: Request) -> dict[str, Any]:
-        """Return diagnostic messages from the in-memory store."""
+        """Return the diagnostic messages, grouped as ``errors``, ``warnings`` and ``info``."""
         from py20305.diagnostics import DiagnosticsStore
 
         store: DiagnosticsStore | None = getattr(request.app.state, "diagnostics", None)
@@ -452,9 +479,9 @@ def create_client_router(
             return {"errors": [], "warnings": [], "info": []}
         return store.snapshot()
 
-    @router.delete("/diagnostics/messages")
+    @router.delete("/diagnostics/messages", summary="Clear all diagnostic messages")
     async def clear_diagnostic_messages(request: Request) -> dict[str, Any]:
-        """Clear all diagnostic messages in the store."""
+        """Clear every diagnostic message."""
         from py20305.diagnostics import DiagnosticsStore
 
         store: DiagnosticsStore | None = getattr(request.app.state, "diagnostics", None)
@@ -462,16 +489,13 @@ def create_client_router(
             store.clear()
         return {"status": "ok"}
 
-    @router.delete("/diagnostics/messages/{entry_id}")
+    @router.delete("/diagnostics/messages/{entry_id}", summary="Dismiss one diagnostic message")
     async def dismiss_diagnostic_message(request: Request, entry_id: str) -> dict[str, Any]:
-        """Dismiss a single diagnostic by id.
+        """Dismiss one diagnostic message.
 
-        Supports the per-row Dismiss button on the management UI's
-        Diagnostics tab. ``entry_id`` is the ``id`` field returned by the
-        ``GET /diagnostics/messages`` snapshot.
-
-        Returns 404 if the id is unknown (already dismissed by another
-        operator, or never existed).
+        ``entry_id`` is the message's ``id`` from ``GET /diagnostics/messages``.
+        Returns 404 when no message has that id, for example because it was
+        already dismissed.
         """
         from py20305.diagnostics import DiagnosticsStore
 
@@ -482,25 +506,28 @@ def create_client_router(
             raise HTTPException(status_code=404, detail="Unknown diagnostic id")
         return {"status": "dismissed", "id": entry_id}
 
-    @router.get("/alarms")
+    @router.get("/alarms", summary="List alarms")
     async def get_alarms() -> list[dict[str, Any]]:
-        """Return active alarms."""
+        """Return the client's alarms. The client keeps no alarms, so the list is always empty."""
         return []
 
-    @router.post("/alarms")
+    @router.post("/alarms", summary="Post an alarm")
     async def post_alarm() -> dict[str, Any]:
-        """Post a new alarm."""
+        """Accept an alarm and return ``ok``. The client does not store or forward it."""
         return {"status": "ok"}
 
     # -----------------------------------------------------------------
     # System Operations
     # -----------------------------------------------------------------
 
-    @router.post("/proxy/http-probe")
+    @router.post("/proxy/http-probe", summary="Probe the server's HTTP-to-HTTPS redirect")
     async def proxy_http_probe(request: Request) -> dict[str, Any]:
-        """Probe the server's HTTP-to-HTTPS redirect, as one call.
+        """Send an HTTP GET to the configured server and follow its redirect over TLS.
 
-        Body: ``{"path": "/dcap", "http_port": 80}``, both optional.
+        Used by the IEEE 2030.5 conformance error tests; it plays no part in
+        normal operation. Optional JSON body: ``path`` (default ``/dcap``) and
+        ``http_port`` (default 80). The request always goes to the configured
+        server host.
         """
         service = service_getter()
         if service is None:
@@ -518,7 +545,7 @@ def create_client_router(
             http_port = 80
         return await service.http_probe(path=path, http_port=http_port)
 
-    @router.get("/subscriptions")
+    @router.get("/subscriptions", summary="List the client's subscriptions")
     async def get_subscriptions() -> dict[str, Any]:
         """Return the client's active subscriptions."""
         service = service_getter()
@@ -526,7 +553,7 @@ def create_client_router(
             return {"subscriptions": []}
         return service.get_subscriptions()
 
-    @router.get("/notifications")
+    @router.get("/notifications", summary="List the received notifications")
     async def get_notifications() -> dict[str, Any]:
         """Return the notifications the client has received."""
         service = service_getter()
@@ -534,16 +561,15 @@ def create_client_router(
             return {"notifications": []}
         return service.get_notifications()
 
-    @router.post("/reconnect")
+    @router.post("/reconnect", summary="Retry the server connection now")
     async def reconnect(request: Request) -> dict[str, Any]:
-        """Retry the upstream server connection immediately.
+        """Retry the connection to the IEEE 2030.5 server now.
 
-        While the client can't reach the IEEE 2030.5 server it keeps the
-        management API up and retries with exponential backoff. This shortcuts
-        the backoff so an operator's "Retry now" click (e.g. after fixing the
-        config, uploading a CA, or registering the LFDI) attempts a fresh
-        connection at once instead of waiting out the current interval. It is a
-        no-op once connected -- there is no backoff to shortcut.
+        While the client cannot reach the server, it retries with exponential
+        backoff. Call this after fixing the cause, for example the
+        configuration, the CA certificate or the device's registration, to
+        retry without waiting for the next attempt. ``triggered`` is false when
+        the client is already connected, since there is nothing to retry.
         """
         logger.info("Manual reconnect requested via API")
         event = getattr(request.app.state, "reconnect_event", None)
@@ -557,36 +583,45 @@ def create_client_router(
             event.set()
         return {"status": "ok", "triggered": triggered}
 
-    @router.post("/rediscover")
+    @router.post("/rediscover", summary="Rediscover the server's resources")
     async def rediscover() -> dict[str, Any]:
-        """Trigger resource rediscovery."""
+        """Walk the server's resources again from the DeviceCapability.
+
+        Returns how many DERPrograms and EndDevices the client then knows.
+        """
         logger.info("Rediscovery requested via API")
         service = service_getter()
         if service is None:
             return {"status": "error", "detail": "not_connected"}
         return await service.trigger_rediscovery()
 
-    @router.post("/poll-now")
+    @router.post("/poll-now", summary="Poll the DER programs now")
     async def poll_now() -> dict[str, Any]:
-        """Trigger an immediate DER control poll."""
+        """Read every DER program's controls now, without waiting for the next poll.
+
+        Returns how many programs were polled.
+        """
         logger.info("Immediate poll requested via API")
         service = service_getter()
         if service is None:
             return {"status": "error", "detail": "not_connected"}
         return await service.poll_now()
 
-    @router.post("/tls-reset")
+    @router.post("/tls-reset", summary="Start a new TLS session")
     async def tls_reset() -> dict[str, Any]:
-        """Reset the TLS session."""
+        """Close the current TLS session with the server. The next request opens a new one."""
         logger.info("TLS reset requested via API")
         service = service_getter()
         if service is None:
             return {"status": "error", "detail": "not_connected"}
         return await service.reset_tls_session()
 
-    @router.post("/tls-ca")
+    @router.post("/tls-ca", summary="Replace the trusted CA certificate")
     async def tls_ca(request: Request) -> dict[str, Any]:
-        """Update the CA trust store and reset TLS session."""
+        """Replace the CA certificates the client trusts, and start a new TLS session.
+
+        JSON body: ``ca_cert``, the CA certificate in PEM. The call fails without it.
+        """
         logger.info("TLS CA update requested via API")
         service = service_getter()
         if service is None:
