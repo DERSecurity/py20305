@@ -2427,11 +2427,11 @@ provides-extras = ["api", "cli", "sunspec", "all", "docs", "dev"]
 [package.metadata.requires-dev]
 build = [
     { name = "build", specifier = ">=1.2" },
-    { name = "setuptools", specifier = ">=68.0" },
+    { name = "setuptools", specifier = ">=77.0" },
 ]
 release = [
     { name = "build", specifier = ">=1.2" },
-    { name = "setuptools", specifier = ">=68.0" },
+    { name = "setuptools", specifier = ">=77.0" },
     { name = "twine", specifier = ">=5.0" },
 ]
 

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -94,7 +94,7 @@ dev = [
 # Keep the setuptools range in step with [build-system] above.
 build = [
     "build>=1.2",
-    "setuptools>=68.0",
+    "setuptools>=77.0",
 ]
 # The build tools plus twine, which checks the metadata before a release.
 release = [
