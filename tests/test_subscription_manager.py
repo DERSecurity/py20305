@@ -171,6 +171,7 @@ class TestSubscribe:
         ]
         assert len(protocol_records) == 1
         assert protocol_records[0].exc_info is None
+        assert "Traceback" not in protocol_records[0].getMessage()
         assert "HTTP 400" in protocol_records[0].getMessage()
 
 

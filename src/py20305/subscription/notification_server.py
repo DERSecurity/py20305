@@ -20,6 +20,7 @@ from lxml import etree
 from py20305.client.connector import SocketPair, socket_pair_of
 from py20305.client.exchange import bounded, endpoint, root_element, validate
 from py20305.client.tls import build_cipher_string
+from py20305.diagnostics import one_line
 from py20305.models.sep.sep import Notification
 from py20305.observers import (
     NO_OBSERVERS,
@@ -43,6 +44,8 @@ if TYPE_CHECKING:
     from py20305.client.traffic_recorder import TrafficRecorder
 
 logger = logging.getLogger(__name__)
+
+_SAFE_PARSER = etree.XMLParser(resolve_entities=False, no_network=True)
 
 # Client-cert verification modes for the notification listener.
 # - off:     CERT_NONE.  No verification at all (insecure -- dev/CI escape hatch).
@@ -642,7 +645,7 @@ def validate_notification(notification: Notification, raw_xml: bytes) -> bool:
         return True
 
     try:
-        tree = etree.fromstring(raw_xml)
+        tree = etree.fromstring(raw_xml, parser=_SAFE_PARSER)
     except etree.XMLSyntaxError:
         return False
 
@@ -668,5 +671,7 @@ def validate_notification(notification: Notification, raw_xml: bytes) -> bool:
     # For list resources, the type ends with "List"
     # For non-list resources, it doesn't
     # We validate structural consistency but don't reject unknown types
-    logger.debug("Notification Resource xsi:type=%s for %s", xsi_type, subscribed)
+    logger.debug(
+        "Notification Resource xsi:type=%s for %s", one_line(xsi_type), one_line(subscribed or "")
+    )
     return True
