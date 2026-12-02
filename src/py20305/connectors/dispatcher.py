@@ -792,17 +792,20 @@ class ConnectorDispatcher:
         *,
         origin: str = CommandOrigin.DDERC_REAPPLY,
         cause_mrid: bytes | None = None,
-    ) -> None:
+    ) -> bool:
         """Apply default DER control (DDERC fallback) to a device.
 
         ``cause_mrid`` names the event whose end brought the default back, for
         the audit trail. ``None`` when no single event caused it. A meter is
         skipped: a default control carries no response to refuse it with.
+
+        Returns False when a command gate refused one of the writes, True
+        otherwise.
         """
         if self._skips_meter(self._lfdi_resolver(device_href), "default control"):
-            return
+            return True
         connector = await self._resolve_connector(device_href)
-        await self._apply_default_control_to_connector(
+        return await self._apply_default_control_to_connector(
             connector,
             dderc,
             curves,
@@ -820,15 +823,16 @@ class ConnectorDispatcher:
         *,
         origin: str = CommandOrigin.DDERC_REAPPLY,
         cause_mrid: bytes | None = None,
-    ) -> None:
+    ) -> bool:
         """Apply default DER control directly to a device identified by LFDI.
 
-        A meter is skipped, as in :meth:`apply_default_control`.
+        A meter is skipped, as in :meth:`apply_default_control`. Returns False
+        when a command gate refused one of the writes.
         """
         if self._skips_meter(lfdi, "default control"):
-            return
+            return True
         connector = await self._resolve_connector_by_lfdi(lfdi)
-        await self._apply_default_control_to_connector(
+        return await self._apply_default_control_to_connector(
             connector,
             dderc,
             curves,
@@ -848,12 +852,13 @@ class ConnectorDispatcher:
         device_href: str | None,
         origin: str = CommandOrigin.DDERC_REAPPLY,
         cause_mrid: bytes | None = None,
-    ) -> None:
+    ) -> bool:
         if connector is None:
-            return
+            return True
 
         label = lfdi or device_href or "<unknown>"
         dderc_mrid = dderc.m_rid.value
+        accepted = True
         translations = translate_default_controls(dderc, curves)
         logger.debug("Applying DDERC fallback to %s (%d mode(s))", label, len(translations))
         unimplemented: list[str] = []
@@ -862,7 +867,7 @@ class ConnectorDispatcher:
             method, reason = self.control_support(connector, method_name)
             if method is not None:
                 try:
-                    await self._apply_one(
+                    if not await self._apply_one(
                         method,
                         method_name,
                         params,
@@ -872,7 +877,8 @@ class ConnectorDispatcher:
                         label=label,
                         applied_mrid=dderc_mrid,
                         cause_mrid=cause_mrid,
-                    )
+                    ):
+                        accepted = False
                 except ModeNotSupportedError as exc:
                     # Same as for a DERControl above.
                     unimplemented.append(method_name)
@@ -891,6 +897,7 @@ class ConnectorDispatcher:
                     connector, lfdi=lfdi, device_href=device_href, method_name=method_name
                 )
         self._require_an_implemented_mode(connector, label, translations, unimplemented, declined)
+        return accepted
 
     @staticmethod
     def _require_an_implemented_mode(
@@ -1257,18 +1264,19 @@ class ConnectorDispatcher:
         modes: frozenset[str],
         *,
         cause_mrid: bytes | None = None,
-    ) -> None:
+    ) -> bool:
         """Disable the named control modes on a device.
 
         ``modes`` are DERControlBase field names (``op_mod_fixed_w``) or the
         CSIP-AUS limit element names (``opModExpLimW``), as the event processor
         tracks them. Called at event end for the modes the ended event set and
-        the DefaultDERControl does not carry. A meter is skipped.
+        the DefaultDERControl does not carry. A meter is skipped. Returns False
+        when a command gate refused one of the writes.
         """
         if self._skips_meter(self._lfdi_resolver(device_href), "mode disable"):
-            return
+            return True
         connector = await self._resolve_connector(device_href)
-        await self._disable_modes_on_connector(
+        return await self._disable_modes_on_connector(
             connector,
             modes,
             lfdi=self._lfdi_resolver(device_href),
@@ -1282,12 +1290,12 @@ class ConnectorDispatcher:
         modes: frozenset[str],
         *,
         cause_mrid: bytes | None = None,
-    ) -> None:
+    ) -> bool:
         """The by-LFDI counterpart of ``disable_modes``."""
         if self._skips_meter(lfdi, "mode disable"):
-            return
+            return True
         connector = await self._resolve_connector_by_lfdi(lfdi)
-        await self._disable_modes_on_connector(
+        return await self._disable_modes_on_connector(
             connector, modes, lfdi=lfdi, label=lfdi, cause_mrid=cause_mrid
         )
 
@@ -1299,9 +1307,10 @@ class ConnectorDispatcher:
         lfdi: str | None,
         label: str,
         cause_mrid: bytes | None,
-    ) -> None:
+    ) -> bool:
         if connector is None:
-            return
+            return True
+        accepted = True
         calls: dict[str, dict[str, Any]] = {}
         for mode in sorted(modes):
             entry = FIELD_DISABLE_CALLS.get(mode)
@@ -1312,7 +1321,7 @@ class ConnectorDispatcher:
             if method is None:
                 continue
             logger.debug("  %s: %s disabled at event end", label, method_name)
-            await self._apply_one(
+            if not await self._apply_one(
                 method,
                 method_name,
                 params,
@@ -1322,7 +1331,9 @@ class ConnectorDispatcher:
                 kind="clear",
                 label=label,
                 cause_mrid=cause_mrid,
-            )
+            ):
+                accepted = False
+        return accepted
 
     async def _clear_control_on_connector(
         self,

@@ -42,6 +42,7 @@ from py20305.models.sep.sep import (
     EndDevice1,
     EventStatus,
     MRidtype,
+    OneHourRangeType,
     PerCentControlType,
     PrimacyType,
     Sfditype,
@@ -542,6 +543,207 @@ class TestRemovedDefaultOwnership:
         await processor.shutdown()
 
         assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 2500}
+
+
+class _Settings(_Recorder):
+    """Also record the setGradW setting a default carries."""
+
+    async def update_set_grad_w(self, params):
+        self.calls.append(("set_grad_w", dict(params)))
+
+
+def _group_processor(
+    state: DiscoveredState, connector: BaseConnector, http: AsyncMock, groups: dict[str, list[str]]
+) -> EventProcessor:
+    return EventProcessor(
+        http,
+        state,
+        _dispatcher(connector),
+        asyncio.Event(),
+        group_lookup=lambda program: groups.get(program),
+    )
+
+
+class TestRemovalOwnership:
+    @pytest.mark.asyncio
+    async def test_an_unread_default_still_governs_at_an_event_end(self) -> None:
+        connector = _Recorder()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [_control(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=6000)))],
+        )
+        processor = _processor(_state(program), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 6000}
+        # A rediscovery rebuilt the program and its default did not parse.
+        program.default_dercontrol = None
+        program.default_dercontrol_unread = True
+        program.der_controls = [
+            _control(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=6000)), status=2)
+        ]
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 2500}
+
+    @pytest.mark.asyncio
+    async def test_an_event_in_its_wind_down_keeps_its_mode(self) -> None:
+        connector = _Recorder()
+        control = _control(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=6000)))
+        control.randomize_duration = OneHourRangeType(value=600)
+        program = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [control],
+        )
+        processor = _processor(_state(program), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        cancelled = control.model_copy(
+            update={
+                "event_status": EventStatus(
+                    current_status=2,
+                    date_time=TimeType(value=int(time.time())),
+                    potentially_superseded=False,
+                )
+            }
+        )
+        program.der_controls = [cancelled]
+        await processor.process_controls("/derp/1")
+        program.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+
+        assert {"enabled": False} not in connector.of("fixed_w")
+        await processor.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_the_lead_fallback_default_keeps_its_settings(self) -> None:
+        connector = _Settings()
+        first = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [],
+        )
+        second_default = _default(
+            DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=4000)),
+            mrid=b"\x21" * 16,
+        ).model_copy(update={"set_grad_w": 500})
+        second = _program("/derp/2", 1, second_default, [])
+        processor = _processor(_state(first, second), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        await processor.process_controls("/derp/2")
+        connector.calls.clear()
+
+        first.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        await processor.process_controls("/derp/2")
+        await processor.shutdown()
+
+        assert connector.of("fixed_w")[-1] == {"enabled": True, "value": 4000}
+        assert connector.of("set_grad_w") == [{"enabled": True, "value": 500}]
+
+    @pytest.mark.asyncio
+    async def test_a_lower_default_that_never_governed_is_not_answered(self) -> None:
+        connector = _Recorder()
+        http = _http()
+
+        def default(mrid: bytes, reply: str) -> DefaultDercontrol:
+            return _default(
+                DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500)),
+                mrid=mrid,
+                response_required=b"\x02",
+                reply_to=reply,
+            )
+
+        first = _program("/derp/1", 0, default(b"\x20" * 16, "/rsps/1/rsp"), [])
+        second = _program("/derp/2", 1, default(b"\x21" * 16, "/rsps/2/rsp"), [])
+        processor = _processor(_state(first, second), connector, http)
+
+        await processor.process_controls("/derp/1")
+        await processor.process_controls("/derp/2")
+        first.default_dercontrol = None
+        second.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        await processor.process_controls("/derp/2")
+        await processor.shutdown()
+
+        responses = _responses(http)
+        assert [r.subject.value for r in responses] == [b"\x20" * 16]
+
+    @pytest.mark.asyncio
+    async def test_a_group_withdrawal_keeps_a_mode_another_device_still_has(self) -> None:
+        connector = _Recorder()
+        lower = _program(
+            "/derp/1",
+            1,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [],
+        )
+        higher = _program(
+            "/derp/0",
+            0,
+            _default(
+                DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=4000)),
+                mrid=b"\x21" * 16,
+            ),
+            [],
+        )
+        state = _state(lower)
+        state.der_programs["/derp/0"] = higher
+        state.end_devices["/edev/2"] = EndDeviceState(
+            device=EndDevice1(
+                m_rid=MRidtype(value=b"\x31" * 16),
+                s_fdi=Sfditype(value=1),
+                changed_time=TimeType(value=0),
+            ),
+            href="/edev/2",
+            lfdi=bytes.fromhex("bb" * 20),
+        )
+        state.device_mapping.add("/derp/1", "/edev/2")
+        state.device_mapping.add("/derp/0", "/edev/2")
+        processor = _group_processor(state, connector, _http(), {"/derp/1": [LFDI]})
+
+        await processor.process_controls("/derp/1")
+        lower.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert {"enabled": False} not in connector.of("fixed_w")
+
+    @pytest.mark.asyncio
+    async def test_a_refused_withdrawal_stays_pending(self) -> None:
+        connector = _Recorder()
+        http = _http()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(
+                DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500)),
+                response_required=b"\x02",
+                reply_to="/rsps/1/rsp",
+            ),
+            [],
+        )
+        processor = _processor(_state(program), connector, http)
+        await processor.process_controls("/derp/1")
+
+        refusing = AsyncMock(side_effect=[False, True])
+        processor._dispatcher.disable_modes = refusing  # type: ignore[method-assign]
+        program.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        assert _responses(http) == []
+
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert refusing.await_count == 2
+        assert [r.status for r in _responses(http)] == [ResponseCode.CANCELLED.value]
 
 
 class TestDefaultReadFailure:

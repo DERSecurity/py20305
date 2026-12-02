@@ -509,8 +509,11 @@ has been removed". The mode goes to the default of the next program that names
 it, or is withdrawn when none does. A mode an active event holds is left to the
 event. The client answers the removal with status 6, naming the removed modes
 in `modesResponded`, when the default's `responseRequired` asks for specific
-responses (bit 1) and it names a `replyTo`. A default that could not be read is
-kept as it was, so a failed read removes nothing. The client compares each
+responses (bit 1) and it names a `replyTo`. A removal stays pending until its
+writes and its response have gone through: a write that fails or that a command
+gate refuses, and a response POST that fails, are tried again on the next pass.
+A default that could not be read is kept as it was, both for this comparison
+and as the default in force, so a failed read removes nothing. The client compares each
 default with the one it read on the previous pass, so a value removed while the
 client was stopped is not detected.
 
