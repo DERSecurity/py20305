@@ -774,6 +774,43 @@ class TestRemovalRetries:
         assert connector.of("fixed_w")[-1] == {"enabled": False}
 
     @pytest.mark.asyncio
+    async def test_a_release_is_retried_after_the_last_program_is_gone(self) -> None:
+        class _FailsTwice(_Recorder):
+            def __init__(self) -> None:
+                super().__init__()
+                self.failures = 0
+
+            async def update_op_mod_fixed_w(self, params):
+                if params == {"enabled": False} and self.failures < 2:
+                    self.failures += 1
+                    raise RuntimeError("device busy")
+                await super().update_op_mod_fixed_w(params)
+
+        connector = _FailsTwice()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [],
+        )
+        state = _state(program)
+        processor = _processor(state, connector, _http())
+
+        await processor.process_controls("/derp/1")
+        program.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        processor.cancel_program("/derp/1")
+        del state.der_programs["/derp/1"]
+        await processor.release_cancelled_program("/derp/1")
+        assert connector.failures == 2
+
+        # No program is left, so only the per-poll retry reaches the release.
+        await processor.settle_pending_removals()
+        await processor.shutdown()
+
+        assert connector.of("fixed_w")[-1] == {"enabled": False}
+
+    @pytest.mark.asyncio
     async def test_a_refused_initial_default_is_sent_again(self) -> None:
         connector = _Recorder()
         program = _program(

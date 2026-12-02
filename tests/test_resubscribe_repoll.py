@@ -361,3 +361,23 @@ class TestForcedFsaRefresh:
             await client._do_poll_fsa()
 
         assert refresh.await_args.kwargs["skip_hrefs"] == {"/edev/1/fsa"}
+
+
+class TestProgramPollRetriesReleases:
+    @pytest.mark.asyncio
+    async def test_the_program_poll_retries_pending_releases(self) -> None:
+        client = CsipClient("https://example.com")
+        with (
+            patch(
+                "py20305.client.csip_client.refresh_der_programs",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            patch("py20305.client.csip_client.refresh_der_controls", new_callable=AsyncMock),
+            patch.object(
+                client._event_processor, "settle_pending_removals", new_callable=AsyncMock
+            ) as settle,
+        ):
+            await client._do_poll_derp()
+
+        settle.assert_awaited_once()

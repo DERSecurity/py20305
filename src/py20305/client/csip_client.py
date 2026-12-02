@@ -1418,6 +1418,9 @@ class CsipClient:
         await refresh_der_controls(self._http, self._state)
         for href in list(self._state.der_programs):
             await self._event_processor.process_controls(href)
+        # Releases of default values whose program is gone are retried here,
+        # since no pass over a program reaches them when no program is left.
+        await self._event_processor.settle_pending_removals()
 
     async def _do_poll_tariff(self) -> None:
         """Pricing poll: re-walk the tariff tree, then relay any active-interval

@@ -750,6 +750,22 @@ class EventProcessor:
         async with self._default_writes:
             await self._settle_default_removals(program_href, frozenset())
 
+    async def settle_pending_removals(self) -> None:
+        """Retry the releases still pending for values removed from defaults of gone programs.
+
+        A pass over a program settles that program's removals, and those of
+        programs no longer discovered. Called once per DERProgram poll too, so
+        the retry still happens when no program is left to process.
+        """
+        gone = {key[0] for key in self._pending_removals} - set(self._state.der_programs)
+        if not gone:
+            return
+        async with self._default_writes:
+            for program_href in sorted(gone):
+                await self._settle_default_removals(program_href, frozenset())
+                if self._closed:
+                    return
+
     async def shutdown(self) -> None:
         """Cancel all event timers + in-flight background tasks and mark closed."""
         self._closed = True
