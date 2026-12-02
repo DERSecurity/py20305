@@ -361,6 +361,9 @@ class CsipClient:
         #: Timer task that retries a failed rediscovery, and the delay before it.
         self._rediscovery_retry_task: asyncio.Task[None] | None = None
         self._rediscovery_retry_delay = _REDISCOVERY_RETRY_INITIAL_S
+        #: Programs held before the last rediscovery that rebuilt the state.
+        #: Kept across failed passes, so a later pass compares against them.
+        self._programs_before_rediscovery: set[str] = set()
         #: One-shot guard for the "no SubscriptionListLink anywhere" warning.
         #: ``_auto_subscribe`` is called on every poll (default 900s) and after every
         #: rediscovery; without this guard a server that never exposes the link would
@@ -2438,17 +2441,31 @@ class CsipClient:
         )
 
     async def _retry_rediscovery(self, delay: float) -> None:
-        """Wait ``delay`` seconds, then run the rediscovery again."""
-        await asyncio.sleep(delay)
-        logger.info("Retrying rediscovery after a failed pass")
-        await self.trigger_rediscovery()
+        """Wait ``delay`` seconds, then run the rediscovery again.
+
+        The task stays tracked until it finishes, so shutdown cancels a retry
+        whose rediscovery or rediscovery callback is still running.
+        """
+        try:
+            await asyncio.sleep(delay)
+            logger.info("Retrying rediscovery after a failed pass")
+            await self.trigger_rediscovery()
+        finally:
+            if self._rediscovery_retry_task is asyncio.current_task():
+                self._rediscovery_retry_task = None
 
     def _stop_rediscovery_retry(self) -> None:
-        """Cancel a waiting retry and reset its delay after a rediscovery completes."""
+        """Cancel a waiting retry and reset its delay after a rediscovery completes.
+
+        A retry that is the running task is left tracked: it clears itself when
+        it finishes.
+        """
         self._rediscovery_retry_delay = _REDISCOVERY_RETRY_INITIAL_S
         task = self._rediscovery_retry_task
+        if task is None or task is asyncio.current_task():
+            return
         self._rediscovery_retry_task = None
-        if task is not None and not task.done() and task is not asyncio.current_task():
+        if not task.done():
             task.cancel()
 
     async def _cancel_rediscovery_retry(self) -> None:
@@ -2509,8 +2526,15 @@ class CsipClient:
                 # so no DERProgram refresh runs on a partly rebuilt state. It
                 # also waits for a refresh already running to finish first.
                 async with self._program_state_lock:
-                    # Remember active programs before clearing state
-                    previous_programs = set(self._state.der_programs.keys())
+                    # Remember active programs before clearing state. Taken only
+                    # from state a pass rebuilt: after a failed pass the state is
+                    # partial, so the set from before the failure still applies,
+                    # or a program removed meanwhile would keep its events.
+                    if self._rediscovery_error is None:
+                        self._programs_before_rediscovery = set(self._state.der_programs)
+                    previous_programs = self._programs_before_rediscovery | set(
+                        self._state.der_programs
+                    )
                     # Taken only from state a pass rebuilt: after a failed pass the
                     # state is incomplete, and the earlier scope still applies.
                     if self._device_filter is not None and self._rediscovery_error is None:

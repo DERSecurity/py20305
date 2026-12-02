@@ -919,14 +919,96 @@ async def test_a_failed_rediscovery_is_retried_until_one_completes(client: CsipC
     ):
         assert not await client.trigger_rediscovery()
         assert client._rediscovery_error is not None
+        retry = client._rediscovery_retry_task
+        assert retry is not None
         await asyncio.wait_for(completed.wait(), 1)
-        while client._rediscovery_lock.locked():
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(retry, 1)
 
     assert calls == 2
     assert client._rediscovery_error is None
     assert client._rediscovery_retry_task is None
     await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_program_removed_while_rediscovery_failed_is_cancelled_after_the_retry(
+    client: CsipClient,
+):
+    """A retry that completes compares against the programs held before the failure.
+
+    The failed pass left a partial state without /derp/2. Comparing the retry's
+    result against that partial state would miss that /derp/2 is gone, and its
+    events would keep running.
+    """
+    client._state.der_programs["/derp/1"] = None  # type: ignore[assignment]
+    client._state.der_programs["/derp/2"] = None  # type: ignore[assignment]
+    _stub_event_processor(client)
+    calls = 0
+
+    async def discover(_http: object, state: DiscoveredState, **_kwargs: object) -> None:
+        nonlocal calls
+        calls += 1
+        state.der_programs["/derp/1"] = None  # type: ignore[assignment]
+        if calls == 1:
+            raise Sep2ConnectionError("connect failed after 3 attempts")
+
+    with (
+        patch("py20305.client.csip_client.discover", side_effect=discover),
+        patch(
+            "py20305.client.csip_client.refresh_function_set_assignments",
+            new_callable=AsyncMock,
+        ),
+        patch("py20305.client.csip_client.refresh_der_programs", new_callable=AsyncMock),
+        patch("py20305.client.csip_client.refresh_der_controls", new_callable=AsyncMock),
+    ):
+        assert not await client.trigger_rediscovery()
+        assert await client.trigger_rediscovery()
+
+    client._event_processor.cancel_program.assert_called_once_with("/derp/2")
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_a_retry_whose_rediscovery_callback_is_running(
+    client: CsipClient,
+):
+    """A retry stays tracked while its rediscovery callback runs, so shutdown stops it."""
+    client._rediscovery_retry_delay = 0.01
+    callback_running = asyncio.Event()
+    callback_cancelled = False
+    calls = 0
+
+    async def discover(*_args: object, **_kwargs: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise Sep2ConnectionError("connect failed after 3 attempts")
+
+    async def on_rediscovered() -> None:
+        nonlocal callback_cancelled
+        callback_running.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            callback_cancelled = True
+            raise
+
+    with (
+        patch("py20305.client.csip_client.discover", side_effect=discover),
+        patch(
+            "py20305.client.csip_client.refresh_function_set_assignments",
+            new_callable=AsyncMock,
+        ),
+        patch("py20305.client.csip_client.refresh_der_programs", new_callable=AsyncMock),
+        patch("py20305.client.csip_client.refresh_der_controls", new_callable=AsyncMock),
+    ):
+        assert not await client.trigger_rediscovery()
+        client.set_on_rediscovered(on_rediscovered)
+        await asyncio.wait_for(callback_running.wait(), 1)
+        assert client._rediscovery_retry_task is not None
+        await asyncio.wait_for(client.shutdown(), 2)
+
+    assert callback_cancelled
 
 
 @pytest.mark.asyncio
