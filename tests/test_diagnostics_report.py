@@ -7,6 +7,7 @@ store initialised by :func:`init_store`.
 
 from __future__ import annotations
 
+import io
 import logging
 
 import pytest
@@ -86,20 +87,47 @@ def test_report_does_not_crash_before_init(
     assert any("early" in r.getMessage() for r in caplog.records)
 
 
-def test_report_forwards_exc_info_to_logger(
+def test_report_logs_the_traceback_of_the_handled_exception(
     diag_store: DiagnosticsStore, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """``exc_info`` reaches the logger so tracebacks land in the log stream."""
+    """``exc_info=True`` puts the traceback in the logged message."""
     with caplog.at_level(logging.ERROR, logger="py20305.diagnostics"):
         try:
             raise RuntimeError("synthetic")
         except RuntimeError:
             report("errors", "caught", exc_info=True)
 
-    err_records = [r for r in caplog.records if r.levelname == "ERROR"]
-    assert any(r.exc_info is not None for r in err_records)
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert record.getMessage().startswith("caught\\nTraceback (most recent call last):")
+    assert "RuntimeError: synthetic" in record.getMessage()
     # Store entry doesn't carry exc info; that's by design.
     assert diag_store.snapshot()["errors"][0]["message"] == "caught"
+
+
+def test_report_keeps_a_peer_controlled_exception_message_on_one_formatted_line(
+    diag_store: DiagnosticsStore,
+) -> None:
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    logger = logging.getLogger("py20305.diagnostics")
+    logger.addHandler(handler)
+    try:
+        try:
+            try:
+                raise ValueError("inner body\nFORGED inner")
+            except ValueError as inner:
+                raise RuntimeError("server said\r\nERROR FORGED entry") from inner
+        except RuntimeError as exc:
+            report("errors", "rediscovery failed", exc_info=exc)
+    finally:
+        logger.removeHandler(handler)
+
+    output = stream.getvalue()
+    assert output.count("\n") == 1
+    assert output.startswith("ERROR rediscovery failed\\nTraceback")
+    assert "server said\\r\\nERROR FORGED entry" in output
+    assert "inner body\\nFORGED inner" in output
 
 
 def test_init_store_is_idempotent_with_explicit_arg() -> None:

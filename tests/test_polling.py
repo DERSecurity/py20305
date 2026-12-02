@@ -144,6 +144,7 @@ async def test_connection_error_logs_warning_without_traceback(
     records = [r for r in caplog.records if "server unreachable" in r.getMessage()]
     assert len(records) >= 1
     assert records[0].exc_info is None
+    assert "Traceback" not in records[0].getMessage()
     assert "Poll fsa" in records[0].getMessage()
 
 
@@ -165,16 +166,17 @@ async def test_protocol_error_logs_warning_without_traceback(
     records = [r for r in caplog.records if "HTTP 404" in r.getMessage()]
     assert len(records) >= 1
     assert records[0].exc_info is None
+    assert "Traceback" not in records[0].getMessage()
 
 
 @pytest.mark.asyncio
 async def test_unexpected_exception_still_logs_traceback(
     caplog: pytest.LogCaptureFixture,
 ):
-    """Non-Sep2 exceptions still attach a full traceback — those are real bugs.
+    """Non-Sep2 exceptions still log a full traceback — those are real bugs.
 
-    The severity is 'warnings' (matches DIAGNOSTICS_AUDIT B1) but ``exc_info``
-    is preserved so the operator gets the stack to debug from.
+    The severity is 'warnings' (matches DIAGNOSTICS_AUDIT B1), and the logged
+    message carries the traceback so the operator gets the stack to debug from.
     """
 
     async def cb() -> None:
@@ -188,7 +190,8 @@ async def test_unexpected_exception_still_logs_traceback(
 
     records = [r for r in caplog.records if "callback failed" in r.getMessage()]
     assert len(records) >= 1
-    assert records[0].exc_info is not None
+    assert "Traceback (most recent call last):" in records[0].getMessage()
+    assert "RuntimeError: unexpected bug" in records[0].getMessage()
 
 
 @pytest.mark.asyncio

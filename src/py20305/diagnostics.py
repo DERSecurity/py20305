@@ -35,7 +35,9 @@ the diagnostics design notes.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
+import traceback
 import uuid
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -275,10 +277,14 @@ def report(
     * ``warnings`` -> ``logging.WARNING``
     * ``info``     -> ``logging.INFO``
 
-    ``exc_info`` is forwarded to the logger only. The diagnostics store
-    keeps a flat ``details`` dict; callers that want structured
-    exception info visible in the UI should pass it explicitly via
-    ``details={"error_kind": ..., "error_msg": str(exc)}``.
+    ``exc_info`` (``True`` for the exception being handled, or an
+    exception instance) adds the formatted traceback, including chained
+    exceptions, to the logged message only. The message and traceback are
+    logged as one line with CR and LF escaped, because an exception message
+    can carry text from a peer, such as a server's response body. The
+    diagnostics store keeps a flat ``details`` dict; callers that want
+    structured exception info visible in the UI should pass it explicitly
+    via ``details={"error_kind": ..., "error_msg": str(exc)}``.
 
     No-op-safe before init: if the module store has not yet been
     initialised (very-early startup, tests that don't init), the log
@@ -286,14 +292,17 @@ def report(
     don't need to guard.
     """
     log_level = _LEVEL_TO_LOGLEVEL[level]
-    log_message = one_line(message)
-    if exc_info:
-        # Forward only when truthy so the resulting LogRecord's exc_info is
-        # left at its default (None) for callers that opted out -- matching
-        # plain logger.warning(msg) behavior.
-        _logger.log(log_level, log_message, exc_info=exc_info)
+    exc = exc_info if isinstance(exc_info, BaseException) else None
+    if exc_info is True:
+        exc = sys.exc_info()[1]
+    if exc is None:
+        log_message = one_line(message)
     else:
-        _logger.log(log_level, log_message)
+        # A logging formatter would append the traceback unescaped, so format
+        # it here and escape it with the message.
+        trace = "".join(traceback.format_exception(exc)).rstrip()
+        log_message = one_line(f"{message}\n{trace}")
+    _logger.log(log_level, log_message)
     store = _store
     if store is None:
         return
