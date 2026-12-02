@@ -7,3 +7,5 @@ src/py20305/models/csipaus/*.py     linguist-generated=true
 # Published standards documents, vendored verbatim as package data.
 src/py20305/schemas/*.xsd           linguist-vendored=true
 
+# Run inside a Linux container, so keep LF even in a Windows checkout.
+.clusterfuzzlite/build.sh           text eol=lf

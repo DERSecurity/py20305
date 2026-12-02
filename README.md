@@ -174,7 +174,7 @@ Project website: <https://open-satori.org>
 uv sync --extra dev             # installs the versions uv.lock pins
 source .venv/bin/activate       # Windows: .venv\Scripts\activate
 pytest tests -q                 # unit tests, no network
-ruff check src tests examples scripts
+ruff check src tests examples scripts fuzz
 mypy
 mkdocs serve                    # docs at http://127.0.0.1:8000
 ```
