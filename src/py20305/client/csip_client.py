@@ -17,6 +17,7 @@ from py20305.client.discovery import (
     aggregations_poll_interval,
     discover,
     refresh_aggregations,
+    refresh_assignments,
     refresh_der_controls,
     refresh_der_controls_for_program,
     refresh_der_programs,
@@ -61,7 +62,9 @@ from py20305.subscription.notification_server import (
 
 if TYPE_CHECKING:
     from py20305.client.aggregation import AggregationInfo
+    from py20305.client.programs import ProgramSource
     from py20305.client.request_budget import RequestLimiter
+    from py20305.client.state import DerProgramState
     from py20305.events.shared_state import EventStateStore
     from py20305.history import History
     from py20305.models.sep.sep import Notification
@@ -172,6 +175,15 @@ class CsipClient:
     work, and ``request_limiter`` paces its requests against a shared budget.
     ``event_state_store`` shares the event state of each EndDevice, so another
     process can take a device over (see :meth:`take_over_devices`).
+
+    ``assignments`` makes this process read DERPrograms for the others: it
+    walks no EndDevice, reads the FunctionSetAssignments named by href and the
+    DERPrograms they name, polls them and subscribes to them, and serves them
+    through :meth:`programs_for`. ``on_programs_read`` is awaited with the
+    hrefs of the assignments whose programs it has just read.
+    ``program_source`` makes this process take the DERPrograms its
+    FunctionSetAssignments name from the host instead of the server (see
+    :mod:`py20305.client.programs`).
     """
 
     def __init__(
@@ -209,7 +221,22 @@ class CsipClient:
         own_end_device: bool = True,
         request_limiter: RequestLimiter | None = None,
         event_state_store: EventStateStore | None = None,
+        assignments: Iterable[str] | None = None,
+        program_source: ProgramSource | None = None,
+        on_programs_read: Callable[[set[str]], Awaitable[None]] | None = None,
     ) -> None:
+        if assignments is not None and device_filter is not None:
+            raise ValueError(
+                "assignments and device_filter cannot both be set: "
+                "a client with assignments walks no EndDevice"
+            )
+        if assignments is not None and program_source is not None:
+            raise ValueError(
+                "assignments and program_source cannot both be set: "
+                "a client either reads programs or takes them from a source"
+            )
+        if on_programs_read is not None and assignments is None:
+            raise ValueError("on_programs_read needs assignments")
         #: Application-level server timebase :
         #: time-of-day-sensitive operations follow the head-end's Time resource;
         #: the OS clock is never touched. Shared via Sep2Client (discovery,
@@ -235,6 +262,14 @@ class CsipClient:
         #: Whether this process does the client's own-EndDevice work. See
         #: the ``own_end_device`` property.
         self._own_end_device = own_end_device
+        #: The FunctionSetAssignments a program-only process reads; None in any
+        #: other process. See the ``assignments`` property.
+        self._assignments: frozenset[str] | None = (
+            frozenset(assignments) if assignments is not None else None
+        )
+        #: Where this process takes its DERPrograms from instead of the server.
+        self._program_source = program_source
+        self._on_programs_read = on_programs_read
         #: Pricing function set opt-in (config-driven). Preserved across
         #: rediscovery (state.clear() keeps it) and gates tariff discovery/poll.
         self._state.pricing_enabled = pricing_enabled
@@ -347,6 +382,14 @@ class CsipClient:
         #: The hrefs this process acted for when the running rediscovery began.
         #: A lifecycle notification during the rediscovery is matched against it.
         self._scope_before_rediscovery: set[str] = set()
+        #: The program resources the source provided when the running
+        #: rediscovery began. Notifications about them stay excluded while the
+        #: rediscovery rebuilds the state, and after one that failed.
+        self._provided_before_rediscovery: set[str] = set()
+        #: Serializes a refresh of the assignments with set_assignments, so a
+        #: refresh never commits the state for an assignment set replaced
+        #: while it read.
+        self._assignments_lock = asyncio.Lock()
         self._dcap_path = dcap_path
         #: LFDI hex -> expected registration PIN. Verified once during the
         #: initial connect() discovery (not on rediscovery). Empty/None
@@ -380,6 +423,161 @@ class CsipClient:
         the next rediscovery.
         """
         return self._device_filter
+
+    @property
+    def assignments(self) -> frozenset[str] | None:
+        """The FunctionSetAssignments hrefs this process reads DERPrograms for, or None.
+
+        A client with assignments walks no EndDevice. It reads each
+        FunctionSetAssignments by href (or, for the DeviceCapability's
+        DERProgramListLink, the list itself), the DERProgramList it names, and
+        each DERProgram with its DERControlList, DefaultDERControl and
+        DERCurveList, once however many assignments name it. It polls them,
+        subscribes to them when it has a subscription manager, and applies and
+        answers no control. Change the set with :meth:`set_assignments`.
+        None, the default, reads DERPrograms through the EndDevices.
+        """
+        return self._assignments
+
+    @property
+    def program_source(self) -> ProgramSource | None:
+        """Where this process takes its DERPrograms from instead of the server, or None.
+
+        With a source, discovery and the program poll read the EndDevices and
+        FunctionSetAssignments from the server as before, and take the
+        DERPrograms each FunctionSetAssignments names, with their DERControls,
+        DefaultDERControl and DERCurves, from the source. The process neither
+        reads nor subscribes to the DERProgramLists and programs, and does not
+        act on notifications about them; the host calls :meth:`poll_now` when
+        the source changes. Event processing runs on what the source gives as
+        it runs on what the server gives.
+        """
+        return self._program_source
+
+    async def programs_for(self, assignment_href: str) -> list[DerProgramState] | None:
+        """Return the DERPrograms one assignment names, as this process last read them.
+
+        Serves a client built with ``assignments`` as a
+        :class:`~py20305.client.programs.ProgramSource` for other clients.
+        Returns None for an href that is not one of its assignments, or whose
+        DERProgramList has not been read yet. The states returned are the ones
+        this process holds; a caller must not modify them.
+        """
+        assignment = self._state.assignments.get(assignment_href)
+        if assignment is None or not assignment.programs_read:
+            return None
+        programs = self._state.der_programs
+        return [programs[href] for href in assignment.program_hrefs if href in programs]
+
+    async def set_assignments(self, assignment_hrefs: Iterable[str]) -> None:
+        """Replace the FunctionSetAssignments this program-only process reads.
+
+        Reads the new assignments and the programs they name that are not held
+        yet, drops the assignments left out and the programs no assignment
+        names any more, and subscribes to what is new. Programs already held
+        are not read again, and no rediscovery runs. Before :meth:`connect`
+        this only records the set.
+
+        Raises ``RuntimeError`` in a client built without ``assignments``.
+        """
+        if self._assignments is None:
+            raise RuntimeError("set_assignments needs a client built with assignments")
+        hrefs = frozenset(assignment_hrefs)
+        read: set[str] = set()
+        async with self._rediscovery_lock, self._program_state_lock, self._assignments_lock:
+            self._assignments = hrefs
+            if self._state.dcap is not None:
+                _, read = await refresh_assignments(self._http, self._state, hrefs, reread=False)
+                if self._subscription_manager is not None:
+                    await self._auto_subscribe()
+                    self._update_poll_suppression()
+        if self._rediscovery_pending:
+            # A rediscovery asked for while this held the lock was coalesced
+            # into a pass that is not running. Run it now.
+            await self.trigger_rediscovery()
+        await self._programs_read(read)
+
+    async def _programs_read(self, assignment_hrefs: set[str]) -> None:
+        """Tell the host which assignments' programs this process has just read."""
+        if self._on_programs_read is None or not assignment_hrefs:
+            return
+        try:
+            await self._on_programs_read(assignment_hrefs)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            from py20305.diagnostics import report
+
+            report(
+                "warnings",
+                f"on_programs_read raised {type(exc).__name__}: {exc}",
+                source="client",
+                dedup_key=f"programs_read:{type(exc).__name__}",
+                details={"error": str(exc)},
+                exc_info=True,
+            )
+
+    def _read_assignment_hrefs(self) -> set[str]:
+        """Return the assignments whose DERProgramList has been read."""
+        return {href for href, a in self._state.assignments.items() if a.programs_read}
+
+    async def _process_programs(self, program_hrefs: Iterable[str]) -> None:
+        """Process the DERControls of each program, in a process that acts for EndDevices.
+
+        A program-only process holds no EndDevice, so it applies and answers nothing.
+        """
+        if self._assignments is not None:
+            return
+        for href in program_hrefs:
+            await self._event_processor.process_controls(href)
+
+    async def _refresh_programs(self, withdrawn: list[tuple[str, str]]) -> list[str]:
+        """Read the DERProgram lists again, from the server or the program source.
+
+        Returns the hrefs of the programs dropped.
+        """
+        if self._assignments is not None:
+            async with self._assignments_lock:
+                # Read the set under the lock: set_assignments may have
+                # replaced it while this waited.
+                removed, _ = await refresh_assignments(self._http, self._state, self._assignments)
+            return removed
+        if self._program_source is None:
+            return await refresh_der_programs(self._http, self._state, withdrawn=withdrawn) or []
+        return (
+            await refresh_der_programs(
+                self._http,
+                self._state,
+                withdrawn=withdrawn,
+                program_source=self._program_source,
+            )
+            or []
+        )
+
+    async def _refresh_controls(self) -> None:
+        """Read each program's DERControls, DefaultDERControl and DERCurves again.
+
+        A process with a program source took them with the programs, so it reads nothing.
+        """
+        if self._program_source is None:
+            await refresh_der_controls(self._http, self._state)
+
+    def _provided_resource_hrefs(self) -> set[str]:
+        """Return the program resources a process with a program source takes from the host."""
+        state = self._state
+        hrefs: set[str | None] = set()
+        if state.dcap is not None:
+            hrefs.add(_extract_href(state.dcap.derprogram_list_link))
+        for edev_state in state.end_devices.values():
+            for fsa in edev_state.fsa_list:
+                hrefs.add(_extract_href(fsa.derprogram_list_link))
+        for program_href, derp_state in state.der_programs.items():
+            hrefs.add(program_href)
+            hrefs.add(_extract_href(derp_state.program.dercontrol_list_link))
+            hrefs.add(_extract_href(derp_state.program.default_dercontrol_link))
+        return {href for href in hrefs if href}
+
+    def _limits_scope(self) -> bool:
+        """Return whether this process acts for only part of what the client sees."""
+        return self._device_filter is not None or self._assignments is not None
 
     @property
     def own_end_device(self) -> bool:
@@ -704,6 +902,8 @@ class CsipClient:
             registration_pins=self._registration_pins,
             dcap_path=self._dcap_path,
             device_filter=self._device_filter,
+            assignments=self._assignments,
+            program_source=self._program_source,
         )
         # Capture the client's own LFDI for comms-loss self-reregistration.
         # Cert-derived and stable across reset_session, so a single capture holds.
@@ -718,6 +918,7 @@ class CsipClient:
             await self._auto_subscribe()
             self._update_poll_suppression()
             self._start_renewal_task()
+        await self._programs_read(self._read_assignment_hrefs())
 
     def _start_renewal_task(self) -> None:
         """Start the subscription renewal task, in a process with own-EndDevice duties."""
@@ -764,8 +965,7 @@ class CsipClient:
         """Start polling and block until shutdown is signaled."""
         logger.info("Starting poll loop")
         # Process controls from initial discovery immediately
-        for href in list(self._state.der_programs):
-            await self._event_processor.process_controls(href)
+        await self._process_programs(list(self._state.der_programs))
         self._start_polls()
         await self._shutdown_event.wait()
         logger.info("Poll loop exiting (shutdown signaled)")
@@ -779,7 +979,8 @@ class CsipClient:
             self._scheduler.schedule("dcap", dcap_rate, self._poll_dcap)
 
         edev_rate = rates.get("edev")
-        if edev_rate is not None:
+        # A program-only process holds no EndDevice to refresh.
+        if edev_rate is not None and self._assignments is None:
             self._scheduler.schedule("edev", edev_rate, self._poll_edev)
 
         fsa_rate = rates.get("fsa")
@@ -1434,18 +1635,19 @@ class CsipClient:
                     len(self._state.end_devices),
                 )
                 withdrawn: list[tuple[str, str]] = []
-                removed_programs = (
-                    await refresh_der_programs(self._http, self._state, withdrawn=withdrawn) or []
-                )
+                removed_programs = await self._refresh_programs(withdrawn)
                 for program_href in removed_programs:
                     self._event_processor.cancel_program(program_href)
                     await self._event_processor.release_cancelled_program(program_href)
                 await self._event_processor.release_withdrawn_devices(withdrawn)
             n_progs = len(self._state.der_programs)
             logger.debug("Polling derp: refreshing controls for %d programs", n_progs)
-            await refresh_der_controls(self._http, self._state)
-            for href in list(self._state.der_programs):
-                await self._event_processor.process_controls(href)
+            await self._refresh_controls()
+            await self._process_programs(list(self._state.der_programs))
+            read = self._read_assignment_hrefs()
+        # After the lock is released: the host's callback may call
+        # set_assignments, which waits for it.
+        await self._programs_read(read)
 
     async def _do_poll_tariff(self) -> None:
         """Pricing poll: re-walk the tariff tree, then relay any active-interval
@@ -1520,6 +1722,10 @@ class CsipClient:
         of skipping it. Waits for a running rediscovery to finish rebuilding
         the state first.
         """
+        if self._program_source is not None:
+            # The source holds the programs: read them all from it again.
+            await self._do_poll_derp()
+            return True
         async with self._program_state_lock:
             program_href = self._state.find_program_for_resource(subscribed_resource)
             if program_href is None:
@@ -1537,9 +1743,18 @@ class CsipClient:
             found = await refresh_der_controls_for_program(
                 self._http, self._state, program_href, strict=strict
             )
-            if found:
-                await self._event_processor.process_controls(program_href)
-            return found
+            if not found:
+                return False
+            await self._process_programs([program_href])
+            read = {
+                href
+                for href, assignment in self._state.assignments.items()
+                if program_href in assignment.program_hrefs
+            }
+        # After the lock is released: the host's callback may call
+        # set_assignments, which waits for it.
+        await self._programs_read(read)
+        return True
 
     async def _do_poll_time(self) -> None:
         """Refresh every Time observation the timebase serves, global and per-FSA.
@@ -1777,6 +1992,12 @@ class CsipClient:
         # subscription only speeds up pickup of schedule edits between polls.
         active_poll_keys.discard("tariff")
 
+        # A process with a program source reads its programs from the source on
+        # the program poll, and subscribes to none of them, so the poll runs
+        # whatever another process subscribed to.
+        if self._program_source is not None:
+            active_poll_keys.discard("derp")
+
         # Suppress keys covered by subscriptions
         for key in active_poll_keys:
             self._scheduler.suppress(key)
@@ -1810,7 +2031,8 @@ class CsipClient:
         edev_list_href = _extract_href(
             self._state.dcap.end_device_list_link if self._state.dcap else None
         )
-        if edev_list_href:
+        # A program-only process walks no EndDevice and does not need the list.
+        if edev_list_href and self._assignments is None:
             desired.add((edev_list_href, "EndDeviceList"))
 
         for edev_state in self._state.end_devices.values():
@@ -1826,8 +2048,15 @@ class CsipClient:
                     if derp_href:
                         desired.add((derp_href, "DERProgramList"))
 
-        # DERControlList and DefaultDERControl per program
-        for derp_state in self._state.der_programs.values():
+        # DERProgramList per assignment of a program-only process
+        for assignment in self._state.assignments.values():
+            if assignment.derp_list_href and assignment.derp_list_subscribable:
+                desired.add((assignment.derp_list_href, "DERProgramList"))
+
+        # DERControlList and DefaultDERControl per program. A process with a
+        # program source leaves these to the process that reads the programs.
+        programs = self._state.der_programs if self._program_source is None else {}
+        for derp_state in programs.values():
             derc_href = _extract_href(derp_state.program.dercontrol_list_link)
             if derc_href and derp_state.derc_list_subscribable:
                 desired.add((derc_href, "DERControlList"))
@@ -1946,10 +2175,28 @@ class CsipClient:
         began, and those it has found since. After a rediscovery that failed,
         the hrefs this process acted for before it still count, so a
         notification retried after the failure is not dropped.
+
+        A program-only process (``assignments``) acts for its assignments,
+        their DERProgramLists, and the DERPrograms with their DERControlLists
+        and DefaultDERControls. A process with a program source never acts for
+        the DERProgramLists and DERPrograms it takes from the source.
         """
-        if self._device_filter is None or self._rediscovery_lock.locked():
+        if self._program_source is not None and href in self._provided_hrefs():
+            return False
+        if not self._limits_scope() or self._rediscovery_lock.locked():
             return True
         return href in self._scope()
+
+    def _provided_hrefs(self) -> set[str]:
+        """Return the program resources the source provides, with the earlier set when it applies.
+
+        The earlier set applies while a rediscovery runs and after one that
+        failed, because the discovered state is then incomplete.
+        """
+        provided = self._provided_resource_hrefs()
+        if self._rediscovery_lock.locked() or self._rediscovery_error is not None:
+            provided |= self._provided_before_rediscovery
+        return provided
 
     def _scope(self) -> set[str]:
         """Return the hrefs this process acts for, with the earlier scope when it applies.
@@ -1964,7 +2211,7 @@ class CsipClient:
 
     def _acts_for_notification(self, href: str, status: int) -> bool:
         """Return whether a notification with ``status`` about ``href`` concerns this process."""
-        if self._device_filter is None or status == STATUS_DEFAULT:
+        if not self._limits_scope() or status == STATUS_DEFAULT:
             return self.acts_for_resource(href)
         return href in self._scope()
 
@@ -1972,16 +2219,21 @@ class CsipClient:
         """Return the hrefs a notification may name that concern this process."""
         state = self._state
         hrefs: set[str | None] = set()
-        if state.dcap is not None:
+        if state.dcap is not None and self._assignments is None:
             hrefs.add(_extract_href(state.dcap.end_device_list_link))
         for edev_href, edev_state in state.end_devices.items():
             hrefs.add(edev_href)
             hrefs.add(_extract_href(edev_state.device.function_set_assignments_list_link))
             for fsa in edev_state.fsa_list:
                 hrefs.add(fsa.href)
-                hrefs.add(_extract_href(fsa.derprogram_list_link))
+                if self._program_source is None:
+                    hrefs.add(_extract_href(fsa.derprogram_list_link))
                 hrefs.add(_extract_href(fsa.tariff_profile_list_link))
-        for program_href, derp_state in state.der_programs.items():
+        for assignment in state.assignments.values():
+            hrefs.add(assignment.href)
+            hrefs.add(assignment.derp_list_href)
+        programs = state.der_programs if self._program_source is None else {}
+        for program_href, derp_state in programs.items():
             hrefs.add(program_href)
             hrefs.add(_extract_href(derp_state.program.dercontrol_list_link))
             hrefs.add(_extract_href(derp_state.program.default_dercontrol_link))
@@ -2516,6 +2768,11 @@ class CsipClient:
             logger.debug("Rediscovery already in progress, will re-run after completion")
             return False
 
+        # The assignments whose programs the last completed pass read. The host
+        # is told after the lock is released: its callback may call
+        # set_assignments, which waits for the lock.
+        read_assignments: set[str] = set()
+        failed = False
         async with self._rediscovery_lock:
             passes = 0
             # A status=1 resubscribe-suppression is deliberately NOT cleared here.
@@ -2557,8 +2814,10 @@ class CsipClient:
                     )
                     # Taken only from state a pass rebuilt: after a failed pass the
                     # state is incomplete, and the earlier scope still applies.
-                    if self._device_filter is not None and self._rediscovery_error is None:
+                    if self._limits_scope() and self._rediscovery_error is None:
                         self._scope_before_rediscovery = self._scoped_resource_hrefs()
+                    if self._program_source is not None and self._rediscovery_error is None:
+                        self._provided_before_rediscovery = self._provided_resource_hrefs()
                     # Signal that state is being rebuilt — event timers that fire
                     # during this window will wait until discover() repopulates it.
                     self._state_ready.clear()
@@ -2590,6 +2849,8 @@ class CsipClient:
                                 self._state,
                                 dcap_path=self._dcap_path,
                                 device_filter=self._device_filter,
+                                assignments=self._assignments,
+                                program_source=self._program_source,
                             )
                             if previous_tariffs:
                                 self._state.tariff_profiles = previous_tariffs
@@ -2655,12 +2916,7 @@ class CsipClient:
                         # discover() and subscription creation (same race as DERControl refresh).
                         await refresh_function_set_assignments(self._http, self._state)
                         withdrawn_pairs: list[tuple[str, str]] = []
-                        pruned_programs = (
-                            await refresh_der_programs(
-                                self._http, self._state, withdrawn=withdrawn_pairs
-                            )
-                            or []
-                        )
+                        pruned_programs = await self._refresh_programs(withdrawn_pairs)
                         if self._subscription_manager:
                             await self._auto_subscribe()
                             self._update_poll_suppression()
@@ -2673,14 +2929,14 @@ class CsipClient:
                         await self._event_processor.release_withdrawn_devices(withdrawn_pairs)
                         # Re-fetch DER controls before processing: data from discover() may be
                         # stale if controls were written during subscription reconciliation.
-                        await refresh_der_controls(self._http, self._state)
+                        await self._refresh_controls()
                         # Process controls discovered during rediscovery immediately
-                        for href in list(self._state.der_programs):
-                            await self._event_processor.process_controls(href)
+                        await self._process_programs(list(self._state.der_programs))
                         self._start_polls()
                         self._rediscovery_error = None
                         self._stop_rediscovery_retry()
                         self._last_completed_pass = this_pass
+                        read_assignments = self._read_assignment_hrefs()
                         logger.info("Rediscovery complete")
                     except Exception as exc:
                         # Re-arm the scheduler so the connectivity heartbeat (and polls)
@@ -2703,7 +2959,8 @@ class CsipClient:
                         self._rediscovery_error = exc
                         self._start_polls()
                         self._schedule_rediscovery_retry()
-                        return False
+                        failed = True
+                        break
                 if not self._rediscovery_pending:
                     break
                 if passes >= _MAX_REDISCOVERY_PASSES:
@@ -2729,6 +2986,9 @@ class CsipClient:
                 logger.info(
                     "Re-running rediscovery (structural change received during previous run)"
                 )
+        await self._programs_read(read_assignments)
+        if failed:
+            return False
         if self._on_rediscovered:
             # Outside the pass loop: a re-run means the state is still moving,
             # and a listener that rescheduled work per pass would do it twice.
@@ -2738,10 +2998,16 @@ class CsipClient:
     def _maintains_whole_set(self) -> bool:
         """Return whether this process may cancel subscriptions it does not want.
 
-        True only with own-EndDevice work and no device filter: a process that
-        acts for some EndDevices does not know what the others need.
+        True only with own-EndDevice work, no device filter, no assignments and
+        no program source: a process that acts for some EndDevices, or reads
+        or takes only the programs, does not know what the others need.
         """
-        return self._own_end_device and self._device_filter is None
+        return (
+            self._own_end_device
+            and self._device_filter is None
+            and self._assignments is None
+            and self._program_source is None
+        )
 
     async def take_over_devices(self, device_hrefs: Iterable[str]) -> bool:
         """Start acting for EndDevices another process stopped acting for.

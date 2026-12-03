@@ -285,6 +285,21 @@ With `forward` set, the listener checks each notification as before, awaits
 listener answers 503, so the server does not take a notification nobody holds
 as delivered.
 
+To tell the server when to try again, give the listener a delay in whole
+seconds:
+
+```python
+listener = NotificationServer(
+    host="0.0.0.0", port=10443, tls=tls, forward=enqueue, forward_retry_after=30
+)
+```
+
+The 503 then carries `Retry-After: 30` (RFC 9110 §10.2.3). Whether and when
+the server delivers the notification again is up to the server; IEEE 2030.5
+does not require it to honor the header. The value must be a positive whole
+number, and the listener refuses any other value when it is built. Without it,
+the 503 carries no `Retry-After`.
+
 Each process reads the queue and calls `process_notification`:
 
 ```python
@@ -303,6 +318,112 @@ rediscovery, except one that reports a resource cancelled, moved or deleted:
 that one is matched against the EndDevices the process acted for when the
 rediscovery began, so a process never acts on the deletion of another
 process's EndDevice.
+
+## Fetch shared programs once
+
+With a device filter, each process walks the FunctionSetAssignments of its own
+EndDevices and fetches the DERPrograms they name. A DERProgram that serves
+EndDevices in several processes, as a program for a whole feeder does, is then
+fetched, polled and subscribed to once per process. To fetch it once, give the
+program work to one process and feed the programs to the others.
+
+### The process that fetches the programs
+
+Build it with the FunctionSetAssignments to read, by href:
+
+```python
+programs = CsipClient(
+    url,
+    tls=tls,
+    own_end_device=False,
+    assignments=["/edev/3/fsa/1", "/edev/4/fsa/1"],
+    on_programs_read=publish,
+)
+```
+
+This process walks no EndDevice. It reads the DeviceCapability and what
+discovery reads without EndDevices (Time, SelfDevice, the EndDeviceList for
+the SubscriptionListLink), then each FunctionSetAssignments by its href, the
+DERProgramList it names, and each DERProgram with its DERControlList,
+DefaultDERControl and DERCurveList. A program that several assignments name is
+read once. For EndDevices that have no FunctionSetAssignments, give the
+DeviceCapability's DERProgramListLink as an assignment.
+
+It polls the programs at the DERProgramList's pollRate (the DeviceCapability's
+when the list gives none) and, with a subscription manager attached,
+subscribes to each DERProgramList, DERControlList and DefaultDERControl the
+server marks subscribable, as a client acting for the EndDevices would. It
+applies no control and posts no Response: it holds no EndDevice. It acts on
+notifications about its assignments, their DERProgramLists and its programs,
+and on no other. It does not read the Pricing function set or the
+FunctionSetAssignments' Time resources; the processes that act for the
+EndDevices read those.
+
+`on_programs_read` is awaited with the hrefs of the assignments whose
+programs the process has just read: after discovery, after each program poll,
+after a notification about a program, and after `set_assignments`. Use it to
+publish the programs to the other processes. An exception it raises is logged
+and the process carries on.
+
+Change the assignments at run time, without a rediscovery:
+
+```python
+await programs.set_assignments(new_hrefs)
+```
+
+It reads the assignments that are new and the programs they name that it does
+not hold yet, subscribes to what is new, and drops the assignments left out
+and the programs no remaining assignment names. Programs it already holds are
+not read again. The server's removal of a FunctionSetAssignments is seen by
+the processes that walk the EndDevices; the host passes it on with
+`set_assignments`. A subscription for a program the process stops reading is
+left in place until it expires.
+
+A client cannot have both `assignments` and a `device_filter`.
+
+### The processes that act for the EndDevices
+
+Give them the programs through a source:
+
+```python
+devices = CsipClient(
+    url, tls=tls, device_filter=mine, own_end_device=False, program_source=source
+)
+```
+
+`source` implements `py20305.client.programs.ProgramSource`: an
+`async def programs_for(assignment_href)` that returns the `DerProgramState` of
+each DERProgram the FunctionSetAssignments at that href names, in list order,
+or None while the programs are not known. For an EndDevice with no
+FunctionSetAssignments, the href asked for is the DeviceCapability's
+DERProgramListLink. A client built with `assignments` is itself a source, so
+in one process `program_source=programs` works as it is. Across processes,
+`program_record()` turns a `DerProgramState` into a dict of JSON types (the
+resources as IEEE 2030.5 XML text) and `program_from_record()` turns it back.
+
+A process with a source walks its EndDevices and their FunctionSetAssignments
+as before, and reads their Time and Pricing resources, but reads no
+DERProgramList, DERProgram, DERControlList, DefaultDERControl or DERCurveList.
+At discovery and at each program poll it asks the source for the programs of
+each FunctionSetAssignments its EndDevices have, and replaces the programs it
+holds with the source's copies. Its event processing runs on those copies as
+it runs on programs it fetched: supersession, primacy, the DefaultDERControl,
+randomization and the Responses it posts follow the same rules. The host
+learns which FunctionSetAssignments the processes need from the hrefs they ask
+the source for, and passes them on with `set_assignments`.
+
+When the source returns None for a FunctionSetAssignments, the process treats
+its DERProgramList as unread: it keeps the programs it held for it and asks
+again at the next poll. To pick up a change at once, call `poll_now()` once
+the source has it, for example from `on_programs_read`.
+
+A process with a source subscribes to none of the programs' resources, never
+suppresses its program poll, and does not act on a notification about a
+DERProgramList or DERProgram it takes from the source
+(`acts_for_resource` returns False), so the host can still deliver every
+notification to every process. When a DERControlList holds more than one page
+and a control disappears from it, the process reads the list once from the
+server to confirm the removal, as a process that fetched it would.
 
 ## Share the request budget
 
@@ -331,6 +452,9 @@ server.
 - **A notification queue** from the listener to the processes, when the
   listener runs in a process that does not act for every EndDevice.
 - **A shared request limiter**, if the server limits the client's request rate.
+- **A program source**, if one process fetches the DERPrograms for the others:
+  the programs that process reads, passed to the others, and the
+  FunctionSetAssignments the others ask for, passed to that process.
 
 ## Defaults
 
@@ -344,4 +468,7 @@ With none of these options, a client behaves exactly as it did before:
 | `CsipClient(own_end_device=...)` | True | This process does all own-EndDevice work |
 | `CsipClient(event_state_store=...)` | None | Event state kept in this process only |
 | `NotificationServer(forward=...)` | None | Each notification is processed here, after the 201 |
+| `NotificationServer(forward_retry_after=...)` | None | A refused hand-off is answered 503 without `Retry-After` |
+| `CsipClient(assignments=...)` | None | DERPrograms are read through the EndDevices |
+| `CsipClient(program_source=...)` | None | DERPrograms are read from the server |
 | `CsipClient(request_limiter=...)` | None | Requests are sent at once |

@@ -16,8 +16,10 @@ from py20305.client.aggregation import aggregation_poll_rate, read_aggregation
 from py20305.client.errors import Sep2ListNotFoundError, Sep2PayloadError, Sep2ProtocolError
 from py20305.client.http import Sep2Client
 from py20305.client.poll_rate import DEFAULT_POLL_RATE, normalize_poll_rate
+from py20305.client.programs import ProgramSource, provided_copy
 from py20305.client.scope import DeviceFilter
 from py20305.client.state import (
+    AssignmentState,
     DerProgramState,
     DeviceMapping,
     DiscoveredState,
@@ -37,6 +39,7 @@ from py20305.models.sep.sep import (
     DerprogramList,
     DeviceCapability,
     EndDeviceList,
+    FunctionSetAssignments,
     FunctionSetAssignmentsList,
     RateComponentList,
     Registration,
@@ -591,6 +594,182 @@ async def _discover_programs_from_pages(
             )
 
 
+async def _take_provided_programs(
+    source: ProgramSource,
+    state: DiscoveredState,
+    device_mapping: DeviceMapping,
+    assignment_href: str | None,
+    edev_href: str,
+    fsa_href: str | None,
+) -> bool:
+    """Map an EndDevice to the DERPrograms the source gives for one assignment.
+
+    Takes the place of reading the assignment's DERProgramList and programs
+    from the server. A program already held is not replaced: discovery keeps
+    the first copy, as it keeps the first read. Returns False when the source
+    does not know the assignment's programs.
+    """
+    if not assignment_href:
+        return False
+    provided = await source.programs_for(assignment_href)
+    if provided is None:
+        logger.debug("No programs provided yet for %s", assignment_href)
+        return False
+    for program in provided:
+        device_mapping.add(program.href, edev_href)
+        if program.href not in state.der_programs:
+            state.der_programs[program.href] = provided_copy(program, fsa_href)
+    return True
+
+
+def _no_end_device(_href: str, _lfdi: str) -> bool:
+    """Reject every EndDevice: the device filter of a program-only client."""
+    return False
+
+
+async def _read_assignment(
+    client: Sep2Client, state: DiscoveredState, assignment: AssignmentState
+) -> None:
+    """Read the FunctionSetAssignments of an assignment and record its DERProgramList href.
+
+    The DeviceCapability's DERProgramListLink is an assignment with no
+    FunctionSetAssignments. A FunctionSetAssignments the server does not
+    serve (404, 204) or that does not parse is left unread, so the next
+    program poll reads it again.
+    """
+    dcap_derp_href = _extract_href(state.dcap.derprogram_list_link) if state.dcap else None
+    if assignment.href == dcap_derp_href:
+        assignment.fsa = None
+        assignment.derp_list_href = dcap_derp_href
+        assignment.read = True
+        return
+    try:
+        fsa = await client.get(assignment.href, FunctionSetAssignments)
+    except Sep2ProtocolError as exc:
+        if exc.status_code in (404, 204):
+            logger.warning(
+                "FunctionSetAssignments at %s %s; reading it again at the next program poll",
+                assignment.href,
+                _absent_reason(exc.status_code),
+            )
+            return
+        raise
+    except Sep2PayloadError as exc:
+        logger.warning("FunctionSetAssignments at %s did not parse: %s", assignment.href, exc)
+        return
+    assignment.fsa = fsa
+    assignment.derp_list_href = _extract_href(fsa.derprogram_list_link)
+    assignment.read = True
+
+
+async def _read_assignment_programs(
+    client: Sep2Client, state: DiscoveredState, assignment: AssignmentState
+) -> bool:
+    """Read an assignment's DERProgramList, and each program on it that is not held yet.
+
+    A program already held gets the DERProgram as listed and its primacy; its
+    DERControlList, DefaultDERControl and DERCurveList are not read again
+    here. Returns False when the list could not be read: the assignment then
+    keeps the programs it named before.
+    """
+    derp_list_href = assignment.derp_list_href
+    if derp_list_href is None:
+        assignment.program_hrefs = []
+        assignment.programs_read = True
+        return True
+    try:
+        derp_pages = await client.get_list(derp_list_href, DerprogramList)
+    except Sep2ProtocolError as exc:
+        if _paging_fault(exc):
+            logger.error(
+                "DERP list at %s stopped answering between pages (%s), skipping",
+                derp_list_href,
+                exc.status_code,
+            )
+            return False
+        raise
+    if not derp_pages:
+        # get_list returns no page for a 404 or 204 on the first one: a list
+        # the server did not serve, which shows no program was withdrawn.
+        logger.debug("DERP list at %s is absent (404 or 204)", derp_list_href)
+        return False
+    fsa_href = assignment.href if assignment.fsa is not None else None
+    program_hrefs: list[str] = []
+    subscribable = False
+    for derp_page in derp_pages:
+        if "derp" not in state.poll_rates and derp_page.poll_rate is not None:
+            state.poll_rates["derp"] = normalize_poll_rate(derp_page.poll_rate, resource_key="derp")
+        subscribable = subscribable or bool(derp_page.subscribable)
+        for derp in derp_page.derprogram:
+            derp_href = derp.href
+            if not derp_href or derp_href in program_hrefs:
+                continue
+            program_hrefs.append(derp_href)
+            held = state.der_programs.get(derp_href)
+            if held is not None:
+                held.program = derp
+                held.primacy = derp.primacy.value if derp.primacy is not None else 0
+                continue
+            derp_state = await _discover_program(client, derp, derp_href)
+            derp_state.discovered_from_fsa_href = fsa_href
+            state.der_programs[derp_href] = derp_state
+            logger.debug("Discovered program %s (primacy=%d)", derp_href, derp_state.primacy)
+    assignment.program_hrefs = program_hrefs
+    assignment.derp_list_subscribable = subscribable
+    assignment.programs_read = True
+    return True
+
+
+async def refresh_assignments(
+    client: Sep2Client,
+    state: DiscoveredState,
+    assignment_hrefs: Iterable[str],
+    *,
+    reread: bool = True,
+) -> tuple[list[str], set[str]]:
+    """Bring a program-only client's assignments up to ``assignment_hrefs``.
+
+    Drops the assignments not in ``assignment_hrefs`` and reads the new ones:
+    the FunctionSetAssignments, its DERProgramList, and each program on it
+    that is not held yet, with its DERControlList, DefaultDERControl and
+    DERCurveList. With ``reread``, the DERProgramList of every other
+    assignment is read again as well; without it, only an assignment that has
+    not been read through yet is. A program no assignment names any more is
+    dropped. An assignment whose list could not be read keeps the programs it
+    named, because the unread list may still name them.
+
+    Returns the hrefs of the programs dropped, and the hrefs of the
+    assignments whose DERProgramList was read.
+    """
+    wanted = set(assignment_hrefs)
+    for href in list(state.assignments):
+        if href not in wanted:
+            del state.assignments[href]
+    read: set[str] = set()
+    for href in sorted(wanted):
+        assignment = state.assignments.get(href)
+        if assignment is None:
+            assignment = AssignmentState(href=href)
+            state.assignments[href] = assignment
+        elif not reread and assignment.programs_read:
+            continue
+        if not assignment.read:
+            await _read_assignment(client, state, assignment)
+            if not assignment.read:
+                continue
+        if await _read_assignment_programs(client, state, assignment):
+            read.add(href)
+    named = {href for assignment in state.assignments.values() for href in assignment.program_hrefs}
+    removed: list[str] = []
+    for href in list(state.der_programs):
+        if href not in named:
+            logger.info("Removing program %s (no assignment names it)", href)
+            del state.der_programs[href]
+            state.device_mapping.remove_program(href)
+            removed.append(href)
+    return removed, read
+
+
 def register_device_prefixes(client: Sep2Client, state: DiscoveredState) -> None:
     """Tell ``client`` each discovered EndDevice's LFDI, keyed by its href.
 
@@ -609,6 +788,8 @@ async def discover(
     registration_pins: dict[str, int] | None = None,
     dcap_path: str = "/dcap",
     device_filter: DeviceFilter | None = None,
+    assignments: Iterable[str] | None = None,
+    program_source: ProgramSource | None = None,
 ) -> None:
     """Run full hierarchical discovery: dcap -> sdev -> edev -> der -> fsa -> derp.
 
@@ -625,11 +806,22 @@ async def discover(
             :mod:`py20305.client.scope`). An EndDevice it rejects is left out
             of ``state.end_devices`` and nothing below it is fetched; its
             SubscriptionListLink is still recorded. None walks every EndDevice.
+        assignments: Walk no EndDevice, and read these FunctionSetAssignments
+            (by href) and the DERPrograms they name instead (see
+            :func:`refresh_assignments`). The DeviceCapability's
+            DERProgramListLink may be given as one. None, the default, reads
+            the DERPrograms through the EndDevices.
+        program_source: Take the DERPrograms each FunctionSetAssignments
+            names from this source instead of reading the DERProgramList and
+            the programs from the server (see :mod:`py20305.client.programs`).
     """
     # Kept for an EndDevice whose FSA list fails to read: the FSAs it named
     # before are still the best knowledge of what it is assigned.
     previous_fsa_hrefs = {href: set(fsas) for href, fsas in state.previous_fsa_hrefs.items()}
     state.clear()
+    if assignments is not None:
+        # The EndDeviceList is still read, for the SubscriptionListLink.
+        device_filter = _no_end_device
 
     # 1. Device Capability (with raw body for CSIP-AUS detection)
     dcap, raw_dcap = await client.get_with_body(dcap_path, DeviceCapability)
@@ -687,6 +879,9 @@ async def discover(
     edev_list_href = _extract_href(dcap.end_device_list_link)
     if not edev_list_href:
         logger.warning("No EndDeviceListLink in DeviceCapability")
+        if assignments is not None:
+            await refresh_assignments(client, state, assignments)
+            _set_derp_poll_rate(state)
         _set_time_poll_rate(state)
         register_device_prefixes(client, state)
         return
@@ -832,24 +1027,29 @@ async def discover(
                         if not derp_list_href:
                             continue
 
-                        try:
-                            derp_pages = await client.get_list(derp_list_href, DerprogramList)
-                        except Sep2ProtocolError as exc:
-                            if _paging_fault(exc):
-                                logger.error(
-                                    "DERP list at %s stopped answering between pages (%s), "
-                                    "skipping",
-                                    derp_list_href,
-                                    exc.status_code,
-                                )
-                                continue
-                            raise
-                        for derp_page in derp_pages:
-                            if hasattr(derp_page, "subscribable") and derp_page.subscribable:
-                                edev_state.derp_list_subscribable = True
-                        await _discover_programs_from_pages(
-                            client, state, device_mapping, derp_pages, edev_href, fsa.href
-                        )
+                        if program_source is not None:
+                            await _take_provided_programs(
+                                program_source, state, device_mapping, fsa.href, edev_href, fsa.href
+                            )
+                        else:
+                            try:
+                                derp_pages = await client.get_list(derp_list_href, DerprogramList)
+                            except Sep2ProtocolError as exc:
+                                if _paging_fault(exc):
+                                    logger.error(
+                                        "DERP list at %s stopped answering between pages (%s), "
+                                        "skipping",
+                                        derp_list_href,
+                                        exc.status_code,
+                                    )
+                                    continue
+                                raise
+                            for derp_page in derp_pages:
+                                if hasattr(derp_page, "subscribable") and derp_page.subscribable:
+                                    edev_state.derp_list_subscribable = True
+                            await _discover_programs_from_pages(
+                                client, state, device_mapping, derp_pages, edev_href, fsa.href
+                            )
 
                         # Gap 9: fetch per-FSA Time resource if available
                         fsa_time_href = _extract_href(fsa.time_link)
@@ -888,20 +1088,26 @@ async def discover(
                 dcap_derp_href = _extract_href(dcap.derprogram_list_link)
                 if dcap_derp_href:
                     logger.info("No FSA for %s, falling back to dcap DERProgramListLink", edev_href)
-                    try:
-                        dcap_derp_pages = await client.get_list(dcap_derp_href, DerprogramList)
-                        await _discover_programs_from_pages(
-                            client, state, device_mapping, dcap_derp_pages, edev_href, None
+                    if program_source is not None:
+                        await _take_provided_programs(
+                            program_source, state, device_mapping, dcap_derp_href, edev_href, None
                         )
-                    except Sep2ProtocolError as exc:
-                        if _paging_fault(exc):
-                            logger.error(
-                                "dcap DERProgramList at %s stopped answering between pages (%s)",
-                                dcap_derp_href,
-                                exc.status_code,
+                    else:
+                        try:
+                            dcap_derp_pages = await client.get_list(dcap_derp_href, DerprogramList)
+                            await _discover_programs_from_pages(
+                                client, state, device_mapping, dcap_derp_pages, edev_href, None
                             )
-                        else:
-                            raise
+                        except Sep2ProtocolError as exc:
+                            if _paging_fault(exc):
+                                logger.error(
+                                    "dcap DERProgramList at %s stopped answering between "
+                                    "pages (%s)",
+                                    dcap_derp_href,
+                                    exc.status_code,
+                                )
+                            else:
+                                raise
 
             # Snapshot the FSA hrefs for removal detection on the next poll. When
             # the list did not read through, keep the previous snapshot: the
@@ -927,14 +1133,14 @@ async def discover(
 
     state.device_mapping = device_mapping
 
+    if assignments is not None:
+        await refresh_assignments(client, state, assignments)
+
     # Set poll rate for DER program control refresh if not already set from the list.
-    # Per IEEE 2030.5, the DeviceCapability pollRate is the default for the
-    # entire hierarchy unless a more specific rate is provided on a sub-resource.
-    if state.der_programs and "derp" not in state.poll_rates:
-        dcap_rate = state.poll_rates.get("dcap")
-        state.poll_rates["derp"] = normalize_poll_rate(
-            None, resource_key="derp", default=dcap_rate or DEFAULT_POLL_RATE
-        )
+    # A client that reads assigned programs or takes them from a source polls even
+    # before it holds any, so programs that arrive later are picked up.
+    if state.der_programs or assignments is not None or program_source is not None:
+        _set_derp_poll_rate(state)
 
     _set_time_poll_rate(state)
 
@@ -1405,6 +1611,7 @@ async def refresh_der_programs(
     client: Sep2Client,
     state: DiscoveredState,
     withdrawn: list[tuple[str, str]] | None = None,
+    program_source: ProgramSource | None = None,
 ) -> list[str]:
     """Re-fetch DER program lists from all known FSAs.
 
@@ -1431,6 +1638,11 @@ async def refresh_der_programs(
     ``withdrawn``, when given, receives each ``(program_href, device_href)``
     pair dropped from the mapping, so a caller can end the control a running
     event still holds on that device.
+
+    ``program_source``, when given, supplies each assignment's programs in
+    place of the server: each program held is replaced by the source's copy,
+    DERControls, DefaultDERControl and DERCurves included, and an assignment
+    the source does not know is treated as a list that could not be read.
 
     Returns a list of removed program hrefs so callers can cancel events.
     """
@@ -1484,6 +1696,31 @@ async def refresh_der_programs(
                         derp_state.primacy,
                     )
 
+    # Programs replaced from the source in this refresh, so a program reached
+    # through several assignments is copied once.
+    taken: set[str] = set()
+
+    async def take(assignment_href: str | None, edev_href: str, fsa_href: str | None) -> bool:
+        """Record the programs the source gives for one assignment of a device."""
+        provided = (
+            await program_source.programs_for(assignment_href)
+            if program_source is not None and assignment_href
+            else None
+        )
+        if provided is None:
+            return False
+        for program in provided:
+            seen_programs.add(program.href)
+            seen_pairs.add((program.href, edev_href))
+            state.device_mapping.add(program.href, edev_href)
+            if program.href in taken:
+                continue
+            taken.add(program.href)
+            held = state.der_programs.get(program.href)
+            origin = held.discovered_from_fsa_href if held is not None else fsa_href
+            state.der_programs[program.href] = provided_copy(program, origin)
+        return True
+
     # The DeviceCapability program list serves a device with no assignments.
     # Read once however many devices need it; None when it could not be read.
     dcap_derp_href = _extract_href(state.dcap.derprogram_list_link) if state.dcap else None
@@ -1494,6 +1731,12 @@ async def refresh_der_programs(
         for fsa in edev_state.fsa_list:
             derp_list_href = _extract_href(fsa.derprogram_list_link)
             if not derp_list_href:
+                continue
+
+            if program_source is not None:
+                if not await take(fsa.href, edev_href, fsa.href):
+                    unreachable_fsas.add(fsa.href)
+                    unverified_devices.add(edev_href)
                 continue
 
             try:
@@ -1518,6 +1761,12 @@ async def refresh_der_programs(
             await walk(derp_pages, edev_href, fsa.href)
 
         if not edev_state.fsa_list and dcap_derp_href:
+            if program_source is not None:
+                if not await take(dcap_derp_href, edev_href, None):
+                    # Programs from this list carry no FSA href.
+                    unreachable_fsas.add(None)
+                    unverified_devices.add(edev_href)
+                continue
             if not dcap_read:
                 dcap_read = True
                 try:
@@ -1556,12 +1805,17 @@ async def refresh_der_programs(
                     withdrawn.append((program_href, edev_href))
 
     # Prune programs no longer in any FSA's DERP list. Preserve programs
-    # from FSAs we couldn't reach (404) since we can't confirm removal.
+    # from FSAs we couldn't reach (404) since we can't confirm removal, and
+    # programs still mapped to a device whose list was not read: that list may
+    # name them, whichever FSA first named them. This keeps the program for
+    # the pair kept above.
     removed: list[str] = []
     for href, ps in list(state.der_programs.items()):
         if href in seen_programs:
             continue
         if ps.discovered_from_fsa_href in unreachable_fsas:
+            continue
+        if unverified_devices.intersection(mapping.program_to_devices.get(href, ())):
             continue
         logger.info("Removing stale program %s (no longer in any DERP list)", href)
         del state.der_programs[href]
@@ -1574,6 +1828,20 @@ async def refresh_der_programs(
         len(removed),
     )
     return removed
+
+
+def _set_derp_poll_rate(state: DiscoveredState) -> None:
+    """Default the DERProgram poll rate to the DeviceCapability's when no list gave one.
+
+    Per IEEE 2030.5, the DeviceCapability pollRate is the default for the
+    entire hierarchy unless a more specific rate is provided on a sub-resource.
+    """
+    if "derp" in state.poll_rates:
+        return
+    dcap_rate = state.poll_rates.get("dcap")
+    state.poll_rates["derp"] = normalize_poll_rate(
+        None, resource_key="derp", default=dcap_rate or DEFAULT_POLL_RATE
+    )
 
 
 def _set_time_poll_rate(state: DiscoveredState) -> None:
