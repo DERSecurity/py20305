@@ -3,6 +3,16 @@
 All Modbus I/O is wrapped in asyncio.to_thread() to avoid blocking the
 event loop. Supports TCP, RTU (serial), and TCP/TLS transports via pysunspec2.
 
+Two locks order the I/O. Each connector has an asyncio lock, so one device's
+operations do not overlap. Devices on one serial port also share that port's
+:class:`~py20305.connectors.shared_link.SharedLink`, held around each request
+and response, around opening the port and around reopening it, so their frames
+do not interleave on the trunk. The link is held per exchange and not per
+operation: an operation is many exchanges and may sleep between them, and a
+device that does not answer would otherwise hold the port for every timeout of
+the operation while the other devices wait. A TCP device owns its socket and
+takes no link.
+
 This module depends on nothing else in this package; callers
 inject an optional ``report`` callback for operational diagnostics.
 """
@@ -25,6 +35,7 @@ from py20305.connectors.errors import (
     ConnectorValueError,
     ConnectorWriteError,
 )
+from py20305.connectors.shared_link import SharedLink, serial_link
 from py20305.connectors.sunspec._meter import (
     METER_MODEL_IDS,
     PowerSignCalibrator,
@@ -90,6 +101,22 @@ _STORAGE_RETRY_SECONDS = 600.0
 # the exception class.
 _PERMANENT_MODBUS_CODES: frozenset[int] = frozenset({1, 2, 3, 4})
 _MODBUS_EXCEPTION_RE = re.compile(r"Modbus exception:?\s*(\d+)")
+
+# pysunspec2's RTU client reports a failed open or write of the serial port
+# with these prefixes (``ModbusClientRTU.open`` and its request methods).
+_SERIAL_PORT_ERROR_RE = re.compile(r"Serial (init|write|close) error")
+
+
+def _is_serial_port_error(exc: BaseException | None) -> bool:
+    """Return whether ``exc`` says the serial port failed, not the device on it.
+
+    pyserial raises ``SerialException``, an ``OSError``, when the port is gone;
+    pysunspec2 wraps a failed write in its own error. A response timeout or a
+    CRC error is a device or line fault and leaves the port usable.
+    """
+    if exc is None:
+        return False
+    return isinstance(exc, OSError) or bool(_SERIAL_PORT_ERROR_RE.search(str(exc)))
 
 
 def _is_permanent_modbus_error(exc: BaseException) -> bool:
@@ -612,6 +639,9 @@ class SunSpecModbusConnector:
             int, tuple[Any, dict[str, list[tuple[float, float]] | None]]
         ] = {}
         self._lock_loop: asyncio.AbstractEventLoop | None = None
+        #: The serial port's link, shared with every device on the port. None
+        #: for the TCP transports, where each device has its own socket.
+        self._link: SharedLink | None = None
         #: Monotonic time before which monitoring skips model 713 (see
         #: _STORAGE_RETRY_SECONDS).
         self._storage_retry_at = 0.0
@@ -630,13 +660,21 @@ class SunSpecModbusConnector:
             )
             self._endpoint_id = f"{host}:{port}"
         elif transport == "rtu":
-            self._target = ss_client.SunSpecModbusClientDeviceRTU(
-                slave_id=unit_id,
-                name=serial_port,
-                baudrate=baudrate,
-                parity=parity,
-                timeout=timeout,
-            )
+            self._link = serial_link(serial_port)
+            # pysunspec2 keeps one client per port name and opens the port when
+            # the first device on it is created, so creation takes the link too.
+            with self._link:
+                self._target = ss_client.SunSpecModbusClientDeviceRTU(
+                    slave_id=unit_id,
+                    name=serial_port,
+                    baudrate=baudrate,
+                    parity=parity,
+                    timeout=timeout,
+                )
+            # Every model read, point write and scan step reaches the port
+            # through these two methods.
+            self._target.read = self._link.guard(self._target.read)
+            self._target.write = self._link.guard(self._target.write)
             self._endpoint_id = f"rtu:{serial_port}"
         elif transport == "tcp+tls":
             self._target = ss_client.SunSpecModbusClientDeviceTCP(
@@ -698,6 +736,11 @@ class SunSpecModbusConnector:
                         exc,
                     )
                     break
+                if self._link is not None:
+                    # A port that failed before this connector was built stays
+                    # closed in pysunspec2's client; reopen it for the next attempt.
+                    with contextlib.suppress(ConnectorConnectionError):
+                        self._reopen_serial_port(exc)
                 if attempt < retries:
                     logger.warning(
                         "SunSpec scan failed (attempt %d/%d): %s — retrying in %.0fs",
@@ -842,8 +885,42 @@ class SunSpecModbusConnector:
     # Internal helpers (all synchronous, called via to_thread)
     # ------------------------------------------------------------------
 
-    def _reconnect(self) -> None:
-        """Reset the Modbus TCP connection to recover from broken pipes."""
+    def _reopen_serial_port(self, cause: BaseException | None) -> None:
+        """Reopen the serial port when it has failed, holding its link.
+
+        The port belongs to every device on it, so it is closed and opened only
+        when ``cause`` says the port itself failed or the port is not open. A
+        device that timed out leaves the port as it is: closing it would cost
+        the other devices a reopen for a fault that is not the port's.
+        """
+        link = self._link
+        client = getattr(self._target, "client", None)
+        if link is None or client is None:
+            return
+        with link:
+            port = getattr(client, "serial", None)
+            is_open = port is not None and getattr(port, "is_open", True)
+            if is_open and not _is_serial_port_error(cause):
+                return
+            with contextlib.suppress(Exception):
+                client.close()
+            try:
+                client.open()
+            except Exception as exc:
+                raise ConnectorConnectionError(
+                    f"Reopening serial port for {self._endpoint_id} failed: {exc}"
+                ) from exc
+            logger.info("Serial port for %s reopened", self._endpoint_id)
+
+    def _reconnect(self, cause: BaseException | None = None) -> None:
+        """Reset the connection to the device to recover from a transport failure.
+
+        A TCP device reconnects its socket. A serial device reopens its port if
+        ``cause`` shows the port failed (see ``_reopen_serial_port``).
+        """
+        if self._link is not None:
+            self._reopen_serial_port(cause)
+            return
         with contextlib.suppress(Exception):
             self._target.disconnect()
         try:
@@ -905,7 +982,7 @@ class SunSpecModbusConnector:
                         "error": str(exc),
                     },
                 )
-            self._reconnect()
+            self._reconnect(exc)
             try:
                 model.read()
             except Exception as retry_exc:

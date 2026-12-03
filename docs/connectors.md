@@ -48,6 +48,63 @@ SunSpecDeviceConfig(
 
 Install it with the `sunspec` extra (`pip install py20305[sunspec]`).
 
+### Several devices on one serial port
+
+Devices on one RS-485 trunk are configured as separate devices with the same
+`serial_port` and different `unit_id`s:
+
+```python
+SunSpecDeviceConfig(lfdi=LFDI_A, transport="rtu", serial_port="/dev/ttyUSB0", unit_id=1)
+SunSpecDeviceConfig(lfdi=LFDI_B, transport="rtu", serial_port="/dev/ttyUSB0", unit_id=2)
+```
+
+The trunk carries one request and its response at a time, so the connector
+shares one lock per serial port among every device on it in the process. The
+lock is held for a single request and response, and covers the scan at
+startup, reads, writes and reopening the port. What follows from that:
+
+- **Devices take turns in the order they asked.** A device that answers slowly
+  or not at all uses one turn per request, so the other devices on the trunk
+  wait for at most its response timeout before their next request.
+- **A timeout frees the port.** The request that timed out fails with
+  `ConnectorConnectionError` for that device only.
+- **A port that fails is reopened.** When the port itself reports an error (a
+  USB adapter unplugged, for one), requests fail for every device on it, and
+  the next request from any of them reopens the port once it is back. A
+  response timeout or a CRC error does not reopen the port.
+- **The port has one configuration.** `baudrate`, `parity` and `timeout` belong
+  to the port. A second device naming a different `baudrate` or `parity` fails
+  at scan, and the `timeout` of the first device constructed on the port
+  applies to all of them.
+- **A port is one port under every name.** On Linux and macOS,
+  `/dev/ttyUSB0` and a `/dev/serial/by-id/` link to it share the lock. On
+  Windows, `COM3`, `com3` and `\\.\COM3` do.
+- **Ports are independent.** Devices on different serial ports, and devices on
+  Modbus TCP, do not wait for each other.
+
+A Modbus TCP device has its own connection, so several unit IDs behind one
+Modbus TCP gateway (the same `host` and `port`) are sent to the gateway
+concurrently, each on its own connection. Ordering them on the serial side is
+then the gateway's job; the connector does not serialize them.
+
+A connector of your own that drives devices on the same serial port takes the
+same lock, so its requests and the SunSpec connector's do not collide:
+
+```python
+from py20305.connectors.shared_link import serial_link
+
+link = serial_link("/dev/ttyUSB0")   # one object per port in the process
+
+def read_registers(request: bytes) -> bytes:
+    with link:                        # one request and its response
+        return exchange(request)
+```
+
+The lock is a thread lock, for blocking I/O run with `asyncio.to_thread` or an
+executor. It is not reentrant: hold it around one exchange, not around code
+that takes it again, and not across an `await`. See
+[`py20305.connectors.shared_link`](reference/connectors.md).
+
 What it reports:
 
 - **Readings.** Real, reactive and apparent power, power factor, frequency,
