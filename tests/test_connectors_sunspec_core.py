@@ -1312,11 +1312,12 @@ class TestSunSpecPLimWattsRegisters:
         model_702.write.assert_called()
 
     @pytest.mark.asyncio
-    async def test_clear_returns_a_discharge_rate_the_device_had_below_its_rating_to_the_rating(
+    async def test_clear_returns_the_discharge_rate_to_the_devices_own_setting(
         self, sunspec_connector
     ):
-        """No limit in force means the nameplate: the device's own earlier
-        setting is not captured, since a capture is lost on restart."""
+        """WDisChaRteMax is the installer's setMaxDischargeRateW. The clear
+        writes back the value from before the first limit, not the nameplate
+        and not an earlier limit."""
         model_702 = sunspec_connector._target.models[702][0]
         model_702.WDisChaRteMax.cvalue = 3000
         model_702.WDisChaRteMaxRtg.cvalue = 5000
@@ -1324,6 +1325,20 @@ class TestSunSpecPLimWattsRegisters:
         await sunspec_connector.update_p_lim_inj({"p_lim_mode_enable": 1, "p_lim_watts": 2000})
         await sunspec_connector.update_p_lim_inj({"p_lim_mode_enable": 1, "p_lim_watts": 1000})
         assert model_702.WDisChaRteMax.cvalue == 1000
+        await sunspec_connector.update_p_lim_inj({"p_lim_mode_enable": 0})
+
+        assert model_702.WDisChaRteMax.cvalue == 3000
+
+    @pytest.mark.asyncio
+    async def test_a_discharge_clear_with_nothing_captured_writes_the_rating(
+        self, sunspec_connector
+    ):
+        """After a restart during an event nothing is captured. The rating
+        at least ends the event's limit, whose value the register still holds."""
+        model_702 = sunspec_connector._target.models[702][0]
+        model_702.WDisChaRteMax.cvalue = 1000
+        model_702.WDisChaRteMaxRtg.cvalue = 5000
+
         await sunspec_connector.update_p_lim_inj({"p_lim_mode_enable": 0})
 
         assert model_702.WDisChaRteMax.cvalue == 5000
@@ -2226,14 +2241,28 @@ class TestSunSpecLoadLim:
         assert model_702.WChaRteMax.cvalue == 2500
 
     @pytest.mark.asyncio
-    async def test_clearing_the_last_charge_limit_writes_the_rating(self, sunspec_connector):
+    async def test_clearing_the_last_charge_limit_restores_the_devices_own_setting(
+        self, sunspec_connector
+    ):
         """A default without a charge limit is a default with none, so the
-        ended event's value must not stay in force. The register goes to the
-        rating, the value for no limit, whatever it held before the event."""
+        ended event's value must not stay in force. The register goes back to
+        the installer's setMaxChargeRateW from before the event, not to the
+        nameplate."""
         model_702 = self._model_702(sunspec_connector)
         model_702.WChaRteMax.cvalue = 3000
         await sunspec_connector.update_load_lim({"load_lim_mode_enable": 1, "load_lim_w": 0})
         assert model_702.WChaRteMax.cvalue == 0
+        await sunspec_connector.update_load_lim({"load_lim_mode_enable": 0})
+        assert model_702.WChaRteMax.cvalue == 3000
+
+    @pytest.mark.asyncio
+    async def test_a_charge_clear_with_nothing_captured_writes_the_rating(
+        self, sunspec_connector
+    ):
+        """After a restart during an event nothing is captured. The rating
+        at least ends the event's limit, whose value the register still holds."""
+        model_702 = self._model_702(sunspec_connector)
+        model_702.WChaRteMax.cvalue = 0
         await sunspec_connector.update_load_lim({"load_lim_mode_enable": 0})
         assert model_702.WChaRteMax.cvalue == 5000
 

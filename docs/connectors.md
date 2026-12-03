@@ -193,7 +193,11 @@ being withdrawn, keeps the first event's starting reading.
 `WChaRteMax`. The connector takes the percent of the `WChaRteMax` the device had
 before the first charge limit in force, held to `WChaRteMaxRtg`, and records the
 result with `opModMaxLimWAbsorb` and CSIP-AUS `opModLoadLimW` on `WChaRteMax`,
-where the lowest applies.
+where the lowest applies. When the last charge limit clears, `WChaRteMax` goes
+back to that value, the installer's setting, as CSIP 4.4.2 returns a DER to the
+setting the interconnection specifies. The value is held in memory: with none
+recorded, as after a restart during an event, the clear writes `WChaRteMaxRtg`,
+which at least ends the event's limit.
 
 The reactive and apparent power limits lower a model 702 setting while they are
 in force: `opModMaxLimVarInject` and `opModMaxLimPctVarInject` lower `VarMaxInj`,
@@ -219,8 +223,9 @@ alone. An `opModMaxLimW` percent keeps meaning a percent of the device's own
 maximum while the mirror is in force: the connector scales the percent it
 writes, so the cap is the lower of the two limits in watts whichever control
 arrives first. When `opModMaxLimWInject` clears, the discharge rate limit
-returns to its rating, the value for no limit, and `WMax` returns to the value
-the device had. The mirror is held in memory, so a restart during an event
+returns to the value the device had before the limit, or to its rating when
+none is recorded, as after a restart during an event, and `WMax` returns to the
+value the device had. The mirror is held in memory, so a restart during an event
 leaves `WMax` at the mirrored value until the device's own value is set again.
 
 The connector does not apply ramp times. A control's `rampTms` is accepted and
