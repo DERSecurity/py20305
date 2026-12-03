@@ -212,6 +212,27 @@ class TestEventEndWithdrawsConnect:
         assert connector.of("connect")[-1] == {"enabled": True, "value": True}
         assert {"enabled": False} not in connector.of("connect")
 
+    @pytest.mark.asyncio
+    async def test_an_event_end_waits_for_a_default_release_in_flight(self) -> None:
+        """The fallback of an ended event waits while a release of removed
+        default values holds the default-write lock, so the release cannot
+        withdraw a mode after the fallback restored it."""
+        connector = _Recorder()
+        program = _program("/derp/1", 0, None, [_control(DercontrolBase(op_mod_connect=False))])
+        processor = _processor(_state(program), connector, _http())
+        await processor.process_controls("/derp/1")
+
+        program.der_controls = [_control(DercontrolBase(op_mod_connect=False), status=2)]
+        async with processor._default_writes:
+            task = asyncio.create_task(processor.process_controls("/derp/1"))
+            for _ in range(50):
+                await asyncio.sleep(0)
+            assert {"enabled": False} not in connector.of("connect")
+        await task
+        await processor.shutdown()
+
+        assert connector.of("connect")[-1] == {"enabled": False}
+
 
 def _responses(http: AsyncMock) -> list[DefaultDercontrolResponse]:
     return [
@@ -927,3 +948,31 @@ class TestDefaultReadFailure:
 
         assert state.default_dercontrol is None
         assert state.default_dercontrol_unread is False
+
+
+class TestReleasedDeviceDefaults:
+    @pytest.mark.asyncio
+    async def test_a_device_taken_back_without_a_snapshot_releases_no_default_value(
+        self,
+    ) -> None:
+        """Releasing a device drops this process's record of which default wrote
+        its modes. The process that held it meanwhile may have written another
+        program's value, so a removal after the device comes back is not
+        released on the strength of the old record."""
+        connector = _Recorder()
+        program = _program(
+            "/derp/1",
+            0,
+            _default(DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500))),
+            [],
+        )
+        processor = _processor(_state(program), connector, _http())
+
+        await processor.process_controls("/derp/1")
+        await processor.release_devices([DEVICE])
+        processor.load_devices([DEVICE])
+        program.default_dercontrol = None
+        await processor.process_controls("/derp/1")
+        await processor.shutdown()
+
+        assert {"enabled": False} not in connector.of("fixed_w")

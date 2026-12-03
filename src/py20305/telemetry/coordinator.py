@@ -14,11 +14,11 @@ resource contains stays in the managers it composes.
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from py20305._log import get_logger
 from py20305.telemetry.mup import DeviceRole, PowerDirection, ReadingProfile
 
 if TYPE_CHECKING:
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from py20305.telemetry.der_resource_manager import DerResourceManager, PutPolicy
     from py20305.telemetry.manager import TelemetryManager
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: DERCapability is nameplate data. It changes when hardware is replaced, so a
 #: daily PUT is generous rather than sparse.

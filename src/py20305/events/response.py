@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import enum
-import logging
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from py20305._log import get_logger
 from py20305.events.modes_bitmask import build_modes_responded, build_modes_responded2
 
 if TYPE_CHECKING:
@@ -38,7 +38,7 @@ from py20305.models.sep.sep import (
 )
 from py20305.server_profile import ServerProfile
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ResponseCode(enum.IntEnum):

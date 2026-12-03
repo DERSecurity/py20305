@@ -8,7 +8,6 @@ Supports automatic renewal of subscriptions before server-side expiry.
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 import string
 import time
@@ -19,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, get_args
 from urllib.parse import urlsplit
 
+from py20305._log import get_logger
 from py20305.client.errors import Sep2ProtocolError
 from py20305.models.sep.sep import Subscription
 
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from py20305.client.http import Sep2Client
     from py20305.subscription.store import SubscriptionStore
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # HTTP statuses on a subscription renewal that signal "the server has
 # forgotten this subscription" (typically because the server restarted
@@ -90,6 +90,22 @@ def notification_uri_key(uri: str | None) -> str | None:
     path = _normalize_percent_encoding(parts.path).rstrip("/")
     query = _normalize_percent_encoding(parts.query)
     return f"{scheme}://{host}{path}" + (f"?{query}" if query else "")
+
+
+def _reference_key(uri: str) -> str:
+    """Return ``uri`` as its path and query, normalized as :func:`notification_uri_key` does.
+
+    The scheme and host are left out, so an absolute URI on the server and the
+    path of the same resource give the same key. A URI that does not parse is
+    returned unchanged.
+    """
+    try:
+        parts = urlsplit(uri.strip())
+    except ValueError:
+        return uri
+    path = _normalize_percent_encoding(parts.path).rstrip("/")
+    query = _normalize_percent_encoding(parts.query)
+    return path + (f"?{query}" if query else "")
 
 
 @dataclass
@@ -320,6 +336,28 @@ class SubscriptionManager:
         """
         current = self._store.get(subscription_uri)
         return current is not None and current.status == "active"
+
+    def held_subscription(self, subscription_uri: str, subscribed_resource: str) -> str | None:
+        """Return the URI the client holds ``subscription_uri`` under, as an active
+        subscription to ``subscribed_resource``, or None.
+
+        A server may name a subscription by an absolute URI where the client
+        holds it by the path its Location gave, or the other way round, so both
+        URIs and both resources are compared by their path and query. A
+        notification that names a subscription the client no longer holds, or
+        holds for another resource, does not end any subscription of the
+        client's.
+        """
+        wanted = _reference_key(subscription_uri)
+        resource = _reference_key(subscribed_resource)
+        for state in self._store.values():
+            if (
+                state.status == "active"
+                and _reference_key(state.subscription_uri) == wanted
+                and _reference_key(state.subscribed_resource) == resource
+            ):
+                return state.subscription_uri
+        return None
 
     @staticmethod
     def _refuse(action: str) -> None:

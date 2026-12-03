@@ -29,6 +29,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from py20305._log import get_logger
 from py20305.client.dnssd.wire import (
     DEFAULT_SERVICE,
     TYPE_A,
@@ -52,7 +53,7 @@ from py20305.client.dnssd.wire import (
     validate_service,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: RFC 6763 §6.1 recommends 75 minutes for the records describing a service and
 #: 120 seconds for address records, on the reasoning that the address is the

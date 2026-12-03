@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -83,6 +83,23 @@ dev = [
     "lxml-stubs>=0.5",
     "import-linter>=2.0",
     "pre-commit>=3.7",
+]
+
+# Tools for building and checking the distributions, installed from uv.lock with
+# its hashes. Not package metadata: a consumer never installs these.
+[dependency-groups]
+# The build frontend and the build backend. CI and the image build with
+# `python -m build --no-isolation`, so the setuptools that builds the wheel is
+# the one uv.lock pins, not the newest one an isolated build would download.
+# Keep the setuptools range in step with [build-system] above.
+build = [
+    "build>=1.2",
+    "setuptools>=77.0",
+]
+# The build tools plus twine, which checks the metadata before a release.
+release = [
+    { include-group = "build" },
+    "twine>=5.0",
 ]
 
 [tool.setuptools.packages.find]

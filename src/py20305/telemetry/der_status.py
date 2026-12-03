@@ -25,10 +25,10 @@ the caller's job.
 
 from __future__ import annotations
 
-import logging
 import time
 from typing import Any
 
+from py20305._log import get_logger
 from py20305.models.sep.sep import (
     ConnectStatusType,
     ConnectStatusType2,
@@ -44,7 +44,7 @@ from py20305.models.sep.sep import (
 )
 from py20305.server_profile import ServerProfile
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: Highest defined value of each enumerated status field.
 _ENUM_MAX: dict[str, int] = {

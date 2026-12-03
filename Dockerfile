@@ -1,20 +1,34 @@
 # Build the wheel in one stage and install it in another, so the runtime image
 # carries neither the build backend nor the source tree -- what ships is the
 # same artifact `pip install py20305` would fetch.
-FROM python:3.13-slim AS build
+#
+# Every image is pinned by digest, and every package comes from uv.lock and is
+# checked against the hashes recorded there. The tags stay in the references so
+# Dependabot can propose updates.
+
+# uv reads uv.lock in the build stage. Only its binary is copied, and only into
+# the build stage.
+FROM ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb AS uv
+
+
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS build
+
+COPY --from=uv /uv /usr/local/bin/uv
+# Use the image's Python, never a downloaded one.
+ENV UV_PYTHON_DOWNLOADS=never
 
 WORKDIR /src
-RUN pip install --no-cache-dir build
 
-# Copy only what the build backend reads. The source tree changes far more
-# often than the metadata, so ordering it this way keeps the dependency layer
+# Install the build frontend and setuptools from uv.lock. The metadata changes
+# far less often than the source tree, so copying it first keeps this layer
 # cached across ordinary edits.
-COPY pyproject.toml README.md LICENSE NOTICE ./
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
+RUN uv sync --locked --only-group build
+
+# No isolation, so the build uses the setuptools installed above rather than
+# downloading the newest one.
 COPY src ./src
-RUN python -m build --wheel --outdir /dist
-
-
-FROM python:3.13-slim AS runtime
+RUN .venv/bin/python -m build --wheel --no-isolation --outdir /dist
 
 # The extras a container deployment actually uses: `cli` for the configuration
 # file the entrypoint reads, `sunspec` to reach a SunSpec device.
@@ -23,9 +37,24 @@ FROM python:3.13-slim AS runtime
 # framework it does not serve.
 ARG EXTRAS=cli,sunspec
 
-COPY --from=build /dist/*.whl /tmp/
-RUN pip install --no-cache-dir "$(echo /tmp/*.whl)[${EXTRAS}]" \
-    && rm -rf /tmp/*.whl
+# Write the runtime dependencies of the package and those extras, with their
+# hashes, for the runtime stage to install.
+RUN extras=""; \
+    for extra in $(echo "${EXTRAS}" | tr ',' ' '); do extras="${extras} --extra ${extra}"; done; \
+    uv export --locked --no-emit-project --format requirements-txt ${extras} \
+        --output-file /dist/requirements.txt
+
+
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS runtime
+
+# Install the dependencies first, hash-checked and from wheels only, so pip
+# neither fetches an unverified file nor builds one from source. Then install
+# the wheel alone; pip check confirms nothing it needs is missing.
+COPY --from=build /dist/ /tmp/
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/requirements.txt \
+    && pip install --no-cache-dir --no-deps /tmp/py20305-*.whl \
+    && pip check \
+    && rm -rf /tmp/*.whl /tmp/requirements.txt
 
 # Runs as a non-root user: this process makes outbound connections and reads a
 # certificate, and needs no privilege beyond that. The ids are pinned rather

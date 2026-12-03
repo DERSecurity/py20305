@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import logging
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -20,6 +19,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from py20305._log import get_logger
 from py20305.client.errors import Sep2ConnectionError, Sep2ProtocolError
 from py20305.client.polling import PollScheduler
 from py20305.client.timebase import ServerTimebase
@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     from py20305.connectors.device_telemetry import DeviceTelemetryEmitter
     from py20305.history.intervals import IntervalHistory
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: Fastest postRate a server can impose through the MirrorUsagePoint. The rate
 #: also sets how often the device is read, so it is held well above the poll-rate

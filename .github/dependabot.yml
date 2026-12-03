@@ -9,9 +9,10 @@
 # that can break the build.
 version: 2
 updates:
-  # uv.lock, which pins the versions CI tests against. Dependabot updates the
-  # lock for every new release, and widens a range in pyproject.toml only when
-  # a release falls outside it.
+  # uv.lock, which pins the versions CI tests against, the build tools CI and
+  # the images use, and the dependencies the images install. Dependabot updates
+  # the lock for every new release, and widens a range in pyproject.toml only
+  # when a release falls outside it.
   - package-ecosystem: uv
     directory: /
     schedule:
@@ -30,7 +31,7 @@ updates:
       actions-minor-and-patch:
         update-types: [minor, patch]
 
-  # Base image of the published container.
+  # Base image and uv image of the published container, pinned by digest.
   - package-ecosystem: docker
     directory: /
     schedule:
@@ -40,10 +41,14 @@ updates:
       docker-minor-and-patch:
         update-types: [minor, patch]
 
-  # Base image of the ClusterFuzzLite build, pinned by digest. Dependabot
-  # updates the digest when the image's latest tag moves.
+  # Base image and uv image of the ClusterFuzzLite build, pinned by digest.
+  # Dependabot updates the base image's digest when its latest tag moves, and
+  # the uv tag and digest for a new uv release.
   - package-ecosystem: docker
     directory: /.clusterfuzzlite
     schedule:
       interval: weekly
       day: monday
+    groups:
+      fuzz-docker-minor-and-patch:
+        update-types: [minor, patch]

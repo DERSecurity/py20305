@@ -31,10 +31,11 @@ several clients in one process.
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Protocol, runtime_checkable
 
-logger = logging.getLogger(__name__)
+from py20305._log import get_logger
+
+logger = get_logger(__name__)
 
 __all__ = ["SNAPSHOT_VERSION", "EventStateStore", "MemoryEventStateStore"]
 

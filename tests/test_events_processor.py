@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from unittest.mock import AsyncMock, patch
 
@@ -3228,8 +3229,11 @@ class TestServerTimebase:
 
         logs = [r for r in caplog.records if "all devices dispatched" in r.getMessage()]
         assert logs, "expected dispatch-complete log line"
-        dispatch_seconds = logs[0].args[-1]  # last %s arg is the dispatch time
-        assert isinstance(dispatch_seconds, float) and dispatch_seconds >= 0
+        # The package logger interpolates the message before handlers see it, so the
+        # dispatch time is read from the text rather than from the record's args.
+        match = re.search(r", (\d+\.\d{2})s for the slowest\)$", logs[0].getMessage())
+        assert match is not None, logs[0].getMessage()
+        assert float(match.group(1)) >= 0
         await proc.shutdown()
 
 

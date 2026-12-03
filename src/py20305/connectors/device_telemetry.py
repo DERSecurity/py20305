@@ -17,10 +17,10 @@ dispatcher share one emitter.
 
 from __future__ import annotations
 
-import logging
 from types import MappingProxyType
 from typing import Any
 
+from py20305._log import get_logger
 from py20305.observers import (
     MAX_ERROR_CHARS,
     DeviceObserver,
@@ -30,7 +30,7 @@ from py20305.observers import (
     ObserverGuard,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def mrid_hex(mrid: bytes | None) -> str | None:

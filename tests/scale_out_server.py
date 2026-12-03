@@ -3,7 +3,8 @@
 Serves one client's view: a DeviceCapability, an EndDeviceList of several
 EndDevices (the first is the client's own and carries the SubscriptionList), a
 FunctionSetAssignments list and a DERProgram per EndDevice, and a DERControl
-list per program. It records every request, every Response POSTed, and keeps a
+list per program. Each FunctionSetAssignments can also be read by its own
+href. It records every request, every Response POSTed, and keeps a
 SubscriptionList that takes POST, PUT and DELETE. The XML is written out by
 hand, so the client's parser is checked against text it did not produce.
 """
@@ -51,6 +52,8 @@ class FakeTreeServer:
     devices: int = 2
     program_of: dict[int, int] = field(default_factory=dict)
     controls: dict[int, list[Control]] = field(default_factory=dict)
+    #: When set, the DeviceCapability links a DERProgramList at /derp naming this program.
+    dcap_program: int | None = None
     requests: list[tuple[str, str]] = field(default_factory=list)
     responses: list[tuple[str, str, int]] = field(default_factory=list)
     subscriptions: dict[str, str] = field(default_factory=dict)
@@ -78,10 +81,21 @@ class FakeTreeServer:
     # -- XML ----------------------------------------------------------------
 
     def _dcap(self) -> str:
+        derp = '<DERProgramListLink href="/derp" all="1"/>' if self.dcap_program is not None else ""
         return (
-            f'<DeviceCapability xmlns="{NS}" href="/dcap" pollRate="900">'
+            f'<DeviceCapability xmlns="{NS}" href="/dcap" pollRate="900">{derp}'
             f'<EndDeviceListLink href="/edev" all="{self.devices}"/>'
             "</DeviceCapability>"
+        )
+
+    def _dcap_derp_list(self) -> str:
+        p = self.dcap_program
+        return (
+            f'<DERProgramList xmlns="{NS}" href="/derp" all="1" results="1">'
+            f'<DERProgram href="/derp/{p}">'
+            f'<DERControlListLink href="/derp/{p}/derc" all="1"/>'
+            f"<mRID>BB0000000000000000000000000000{p:02X}</mRID>"
+            "<primacy>1</primacy></DERProgram></DERProgramList>"
         )
 
     def _edev_list(self) -> str:
@@ -107,6 +121,14 @@ class FakeTreeServer:
             f'<DERProgramListLink href="/edev/{i}/fsa/1/derp" all="1"/>'
             f"<mRID>AA0000000000000000000000000000{i:02X}</mRID>"
             "</FunctionSetAssignments></FunctionSetAssignmentsList>"
+        )
+
+    def _fsa(self, i: int) -> str:
+        return (
+            f'<FunctionSetAssignments xmlns="{NS}" href="/edev/{i}/fsa/1">'
+            f'<DERProgramListLink href="/edev/{i}/fsa/1/derp" all="1"/>'
+            f"<mRID>AA0000000000000000000000000000{i:02X}</mRID>"
+            "</FunctionSetAssignments>"
         )
 
     def _derp_list(self, i: int) -> str:
@@ -167,10 +189,14 @@ class FakeTreeServer:
             return self._xml(self._dcap())
         if path == "/edev":
             return self._xml(self._edev_list())
+        if path == "/derp" and self.dcap_program is not None:
+            return self._xml(self._dcap_derp_list())
         if path == SUB_LIST:
             return self._xml(self._sub_list())
         if parts[0] == "edev" and parts[2:] == ["fsa"]:
             return self._xml(self._fsa_list(int(parts[1])))
+        if parts[0] == "edev" and parts[2:] == ["fsa", "1"]:
+            return self._xml(self._fsa(int(parts[1])))
         if parts[0] == "edev" and parts[2:] == ["fsa", "1", "derp"]:
             return self._xml(self._derp_list(int(parts[1])))
         if parts[0] == "derp" and parts[2:] == ["derc"]:

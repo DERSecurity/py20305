@@ -11,7 +11,6 @@ import asyncio
 import contextlib
 import hashlib
 import json
-import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
@@ -21,6 +20,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from py20305._log import get_logger
 from py20305.audit import AuditEmitter
 from py20305.client.discovery import read_der_control_mrids
 from py20305.client.http import Sep2Client
@@ -60,7 +60,7 @@ from py20305.models.sep.sep import (
     RespondableSubscribableIdentifiedObject,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: CSIP-AUS Dynamic-Operating-Envelope limit fields. They ride in
 #: ``DERControlBase.other_element``, not as first-class base attributes; see
@@ -345,9 +345,9 @@ class EventProcessor:
         #: not clear it, so it still says whose value a device was running
         #: when that program removes it.
         self._default_writers: dict[tuple[bytes, str], str] = {}
-        #: Held while default values are released or the initial default pass
-        #: writes, so a release still in flight cannot land after a pass that
-        #: restored the same mode.
+        #: Held while default values are released, the initial default pass
+        #: writes, or an ended event falls back to the defaults, so a release
+        #: still in flight cannot land after a write that restored the same mode.
         self._default_writes = asyncio.Lock()
         self._timer_mgr = EventTimerManager(shutdown)
         self._mode_tracker = ActiveModeTracker()
@@ -2583,6 +2583,11 @@ class EventProcessor:
             edev = self._state.end_devices.get(dev_href)
             if edev is not None:
                 self._dderc_tracker.clear_devices({edev.lfdi})
+                # Which default last wrote each mode is this process's record.
+                # The process taking the device over may write other defaults,
+                # so a stale entry would misclassify a later removal.
+                for key in [k for k in self._default_writers if k[0] == edev.lfdi]:
+                    del self._default_writers[key]
         for record in self._store.values():
             devices = set(mapping.get(record.program_href, []))
             for dev_href in released:
@@ -2653,6 +2658,25 @@ class EventProcessor:
         await self._apply_dderc_fallback(record, clear_if_no_dderc=True)
 
     async def _apply_dderc_fallback(
+        self,
+        record: EventRecord,
+        *,
+        clear_if_no_dderc: bool = False,
+        only: Collection[str] | None = None,
+        exclude: set[str] | None = None,
+    ) -> None:
+        """Run :meth:`_apply_dderc_fallback_unlocked` under the default-write lock.
+
+        Waits for a release of removed default values that is still in flight,
+        so the release cannot withdraw a mode after the fallback restored it.
+        No code that holds the lock calls the fallback.
+        """
+        async with self._default_writes:
+            await self._apply_dderc_fallback_unlocked(
+                record, clear_if_no_dderc=clear_if_no_dderc, only=only, exclude=exclude
+            )
+
+    async def _apply_dderc_fallback_unlocked(
         self,
         record: EventRecord,
         *,

@@ -35,13 +35,13 @@ different ReadingType from the same identity under DEFAULT.
 from __future__ import annotations
 
 import hashlib
-import logging
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 
+from py20305._log import get_logger
 from py20305.connectors.reading import (
     DEFAULT_MULTIPLIER,
     Reading,
@@ -72,7 +72,7 @@ from py20305.models.sep import (
 )
 from py20305.telemetry.scaling import FLOW_NET, FLOW_NORMAL, FLOW_NOT_APPLICABLE, FLOW_REVERSE
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Default Private Enterprise Number (DER Security Corp)
 DEFAULT_PEN = 53630

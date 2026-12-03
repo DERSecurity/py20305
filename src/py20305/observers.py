@@ -43,7 +43,6 @@ exception, counts it and logs it.
 
 from __future__ import annotations
 
-import logging
 import queue
 import threading
 import time
@@ -54,7 +53,9 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Generic, TypeVar
 
-logger = logging.getLogger(__name__)
+from py20305._log import get_logger
+
+logger = get_logger(__name__)
 
 #: The version of every record shape in this module.
 RECORD_VERSION = 1
