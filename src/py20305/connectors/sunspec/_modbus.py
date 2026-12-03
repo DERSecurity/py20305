@@ -202,6 +202,24 @@ _DEPT_REF_VA_MAX_PCT = 3
 #: leaves the curve points unadjusted.
 _VREF_UNADJUSTED_PCT = 100.0
 
+#: Inclusive upper bounds on the raw value a trip curve point may hold. SunSpec
+#: reserves 0xFFFF and 0xFFFFFFFF as "not implemented", so a value that encodes
+#: to one of them would read back as no value at all.
+_U16_WRITABLE_MAX = 0xFFFE
+_U32_WRITABLE_MAX = 0xFFFFFFFE
+#: The SunSpec trip models: each one's function name, the point that holds a
+#: curve point's level, that point's scale factor, and the largest raw value it
+#: holds. Models 707 and 708 give the level as a percent of nominal voltage in a
+#: uint16, 709 and 710 in hertz in a uint32.
+_TRIP_MODELS: dict[int, tuple[str, str, str, int]] = {
+    707: ("Low Voltage Trip", "V", "V_SF", _U16_WRITABLE_MAX),
+    708: ("High Voltage Trip", "V", "V_SF", _U16_WRITABLE_MAX),
+    709: ("Low Frequency Trip", "Hz", "Hz_SF", _U32_WRITABLE_MAX),
+    710: ("High Frequency Trip", "Hz", "Hz_SF", _U32_WRITABLE_MAX),
+}
+#: The curves of one trip curve set.
+_TRIP_CURVES: tuple[str, ...] = ("MustTrip", "MayTrip", "MomCess")
+
 
 def _resolve_point(model: Any, dotted: str) -> Any:
     """Return the point at ``dotted`` (e.g. ``"PFWInj.PF"``).
@@ -412,6 +430,81 @@ def _whole_seconds(seconds: object, control: str, quantity: str) -> int:
     return round(number)
 
 
+def _scale_factor(model: Any, name: str) -> int:
+    """Return the model's scale factor point ``name``, or 0 when it is not implemented."""
+    value = getattr(model, name).value
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _trip_points(
+    curve: dict[str, list[float]], level_scale: int, level_max: int, tms_scale: int, label: str
+) -> list[tuple[float, float]]:
+    """Return a ride-through curve's (level, seconds) points, or raise if one cannot be written.
+
+    The level is scaled by ``level_scale`` and must encode to at most
+    ``level_max``; the duration is a ``uint32`` scaled by ``tms_scale`` (SunSpec
+    models 707 to 710). A negative,
+    non-finite or oversized value is refused before anything is written, so the
+    control is rejected rather than partly staged.
+    """
+    levels = curve["levels"]
+    seconds = curve["seconds"]
+    if not levels or len(levels) != len(seconds):
+        raise ConnectorValueError(f"{label} curve has no points to write")
+    return [
+        (
+            _register_value(level, level_scale, level_max, label, "level"),
+            _register_value(tms, tms_scale, _U32_WRITABLE_MAX, label, "duration"),
+        )
+        for level, tms in zip(levels, seconds, strict=True)
+    ]
+
+
+def _staging_curve_set(curve_sets: Any) -> int | None:
+    """Return the index of the first writable curve set after curve 1, or None.
+
+    Curve 1 is the set in force, so a curve is staged in a later set and adopted
+    from there. A set whose ``ReadOnly`` point reads 1 cannot be written.
+    """
+    for index in range(1, len(curve_sets)):
+        if curve_sets[index].ReadOnly.value != 1:
+            return index
+    return None
+
+
+def _require_trip_capacity(group: Any, points: list[tuple[float, float]], label: str) -> None:
+    """Raise if the curve has more points than the device's curve holds (``NPt``).
+
+    A curve the device cannot hold is a curve no write can apply, so it is
+    refused as an invalid control (status 253) before anything is written.
+    """
+    capacity = len(group.Pt)
+    if len(points) > capacity:
+        raise ConnectorValueError(
+            f"{label} curve has {len(points)} points but the device holds only "
+            f"{capacity} (NPt); refusing to write."
+        )
+
+
+def _register_value(value: object, scale: int, bound: int, label: str, quantity: str) -> float:
+    """Return ``value``, or raise if it is negative or its register value exceeds ``bound``.
+
+    The sign is checked on the value itself: a negative value smaller than the
+    register's resolution would otherwise round to 0 and pass. The register
+    value is computed as pysunspec2 encodes a ``cvalue``: rounded to the scale
+    factor's decimal places, then scaled and rounded again, so the check sees
+    the value that would be written.
+    """
+    number = _as_number(value, label, quantity)
+    raw = round(round(number, abs(scale)) / math.pow(10, scale))
+    if number < 0 or raw > bound:
+        raise ConnectorValueError(
+            f"{label} {quantity} {number:g} does not fit the register "
+            f"(0 to {bound} at scale factor {scale}); refusing to write."
+        )
+    return number
+
+
 class SunSpecModbusConnector:
     """SunSpec Modbus connector for physical DER devices.
 
@@ -510,6 +603,14 @@ class SunSpecModbusConnector:
         #: head-end re-sends a control every event, and an operator needs
         #: to see the gap once, not on every dispatch.
         self._unsupported_reported: set[str] = set()
+        #: The device's own trip settings, by trip model: its ``Ena`` and the
+        #: (level, seconds) points of each curve it had in force before this
+        #: connector first wrote that model, None for a curve it does not
+        #: implement. A withdrawn curve is written back from here, and the whole
+        #: set when every curve is withdrawn.
+        self._trip_baseline: dict[
+            int, tuple[Any, dict[str, list[tuple[float, float]] | None]]
+        ] = {}
         self._lock_loop: asyncio.AbstractEventLoop | None = None
         #: Monotonic time before which monitoring skips model 713 (see
         #: _STORAGE_RETRY_SECONDS).
@@ -650,6 +751,27 @@ class SunSpecModbusConnector:
             raise ConnectorConnectionError("Model 702 scanned but WMaxRtg is not yet populated")
         if model.W_SF.value is None:
             raise ConnectorConnectionError("Model 702 scanned but W_SF is not yet populated")
+
+    def trip_curves_supported(self) -> set[tuple[int, str]]:
+        """Return the (trip model, curve) pairs this device can take a ride-through curve on.
+
+        A curve counts when the device has the trip model, a writable curve set
+        to stage it in, and that curve. Uses the values the scan read, so no
+        request is sent to the device.
+        """
+        supported: set[tuple[int, str]] = set()
+        for model_id in _TRIP_MODELS:
+            instances = self._target.models.get(model_id)
+            if not instances:
+                continue
+            curve_sets = instances[0].Crv
+            index = _staging_curve_set(curve_sets)
+            if index is None:
+                continue
+            for name in _TRIP_CURVES:
+                if getattr(curve_sets[index], name).ActPt.value is not None:
+                    supported.add((model_id, name))
+        return supported
 
     def charge_limit_supported(self) -> bool:
         """Return whether the device can take an absorb-direction active-power limit.
@@ -1205,6 +1327,128 @@ class SunSpecModbusConnector:
         crv.write()
         self._adopt_curve(model)
         self._update_enable(model.Ena, 1, "Active Power-Reactive Power")
+
+    def _update_trip_sync(self, params: dict[str, Any]) -> None:
+        """Apply the ride-through curves of one trip model (707, 708, 709 or 710).
+
+        ``params`` carries the model, the IEEE 2030.5 element being applied, and
+        the curve in force for each of the model's three curves, or None for a
+        curve no control sets. The three curves share one curve set, so they are
+        written together: a curve no control sets keeps the device's own points,
+        and a curve the device does not implement is not written. The set is
+        staged in the first writable curve set after curve 1 and adopted before
+        ``Ena`` is raised, so a refused write leaves the function as it was. When
+        no control sets any curve, the device's own curves and ``Ena`` are written
+        back.
+
+        A device without the model, with no curve set to stage a curve in, or
+        without the curve a control sets declines the control (IEEE 2030.5
+        Table 31 status 251).
+        """
+        model_id: int = params["model"]
+        element: str = params["element"]
+        label, level_point, level_sf, level_max = _TRIP_MODELS[model_id]
+        wanted = {name: curve for name, curve in params["curves"].items() if curve is not None}
+        if not wanted:
+            self._restore_trip(model_id)
+            return
+        if not self._target.models.get(model_id):
+            self._control_unsupported(
+                element, f"the device has no SunSpec model {model_id} ({label})"
+            )
+        model = self._get_model(model_id)
+        index = _staging_curve_set(model.Crv)
+        if index is None:
+            self._control_unsupported(
+                element,
+                f"model {model_id} ({label}) has no writable curve set to stage a curve in",
+            )
+        staged = model.Crv[index]
+        for name in wanted:
+            if getattr(staged, name).ActPt.value is None:
+                self._control_unsupported(
+                    element, f"model {model_id} ({label}) does not implement the {name} curve"
+                )
+        level_scale = _scale_factor(model, level_sf)
+        tms_scale = _scale_factor(model, "Tms_SF")
+        points = {
+            name: _trip_points(curve, level_scale, level_max, tms_scale, f"{element} {name}")
+            for name, curve in wanted.items()
+        }
+        saved = self._trip_baseline.get(model_id) or self._read_trip_settings(model, level_point)
+        _ena, own = saved
+        curve_set = {name: points.get(name, own[name]) for name in _TRIP_CURVES}
+        for name, curve_points in curve_set.items():
+            if curve_points is not None:
+                _require_trip_capacity(getattr(staged, name), curve_points, f"{element} {name}")
+        # Recorded only once the write is certain to be attempted, so a refused
+        # first control leaves nothing behind for a later one to restore.
+        self._trip_baseline.setdefault(model_id, saved)
+        for name, curve_points in curve_set.items():
+            if curve_points is not None:
+                self._stage_trip_curve(getattr(staged, name), curve_points, level_point)
+        staged.write()
+        self._adopt_curve(model, index + 1)
+        self._update_enable(model.Ena, 1, label)
+
+    def _restore_trip(self, model_id: int) -> None:
+        """Write back the trip settings the device had before this connector wrote them.
+
+        Nothing is written when the connector never wrote the model.
+        """
+        saved = self._trip_baseline.get(model_id)
+        if saved is None:
+            return
+        label, level_point, _level_sf, _level_max = _TRIP_MODELS[model_id]
+        ena, own = saved
+        model = self._get_model(model_id)
+        index = _staging_curve_set(model.Crv)
+        if index is None:
+            raise ConnectorWriteError(
+                f"model {model_id} ({label}) has no writable curve set to restore the "
+                f"device's own curves through"
+            )
+        staged = model.Crv[index]
+        for name in _TRIP_CURVES:
+            curve_points = own[name]
+            if curve_points is not None:
+                self._stage_trip_curve(getattr(staged, name), curve_points, level_point)
+        staged.write()
+        self._adopt_curve(model, index + 1)
+        if ena is not None:
+            self._update_enable(model.Ena, ena, label)
+        del self._trip_baseline[model_id]
+
+    @staticmethod
+    def _read_trip_settings(
+        model: Any, level_point: str
+    ) -> tuple[Any, dict[str, list[tuple[float, float]] | None]]:
+        """Return the model's ``Ena`` and the points of each curve in force (curve 1).
+
+        A curve the device does not implement (its ``ActPt`` reads as not
+        implemented) is None.
+        """
+        active = model.Crv[0]
+        curves: dict[str, list[tuple[float, float]] | None] = {}
+        for name in _TRIP_CURVES:
+            group = getattr(active, name)
+            count = group.ActPt.value
+            if count is None:
+                curves[name] = None
+                continue
+            n = count if isinstance(count, int) and count > 0 else 0
+            curves[name] = [
+                (getattr(point, level_point).cvalue, point.Tms.cvalue) for point in group.Pt[:n]
+            ]
+        return model.Ena.value, curves
+
+    @staticmethod
+    def _stage_trip_curve(group: Any, points: list[tuple[float, float]], level_point: str) -> None:
+        """Set one curve of the staged curve set to ``points``; written with the set."""
+        group.ActPt.value = len(points)
+        for i, (level, seconds) in enumerate(points):
+            getattr(group.Pt[i], level_point).cvalue = level
+            group.Pt[i].Tms.cvalue = seconds
 
     def _wmax_scale(self) -> float:
         """Return the factor from a percent of the device's own WMax to one of WMax now.
@@ -2187,6 +2431,11 @@ class SunSpecModbusConnector:
     async def update_qp(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
             await asyncio.to_thread(self._update_qp_sync, params)
+        return None
+
+    async def update_trip(self, params: dict[str, Any]) -> ConnectorPayload:
+        async with self._get_lock():
+            await asyncio.to_thread(self._update_trip_sync, params)
         return None
 
     async def update_p_lim(self, params: dict[str, Any]) -> ConnectorPayload:

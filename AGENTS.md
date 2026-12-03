@@ -41,7 +41,7 @@ pytest tests -q                              # the unit suite: offline, no Docke
 pytest tests/test_identity.py -q             # one file
 pytest tests -q -k "lfdi"                    # the tests whose names match
 
-ruff check src tests examples scripts        # lint
+ruff check src tests examples scripts fuzz   # lint
 mypy src/py20305                             # types
 python scripts/build_changelog.py --check    # the changelog fragments; --preview renders them
 mkdocs build --strict                        # the documentation; `mkdocs serve` to read it
@@ -306,6 +306,7 @@ State the decision in one sentence, then the reason, then what it costs.
 | Recorded XML and other test data | `tests/fixtures/` |
 | Tests against simulated devices and brokers | `tests/scenario/` |
 | Tests against a live server | `tests/e2e/` |
+| Fuzz targets, their seed inputs and the ClusterFuzzLite build | `fuzz/`, `.clusterfuzzlite/` |
 | Example configuration and deployment files | `examples/` |
 | Scripts a maintainer or CI runs | `scripts/` |
 | Release tooling | `tools/` |

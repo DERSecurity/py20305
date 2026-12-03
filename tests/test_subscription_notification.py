@@ -169,6 +169,35 @@ class TestValidateNotification:
         n = parse_notification(NOTIFICATION_WITH_RESOURCE)
         assert validate_notification(n, NOTIFICATION_WITH_RESOURCE) is True
 
+    def test_entity_content_is_not_parsed_as_a_resource_element(self, caplog):
+        n = parse_notification(NOTIFICATION_WITH_RESOURCE)
+        raw = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b"<!DOCTYPE Notification [<!ENTITY r '<Resource"
+            b' xmlns="urn:ieee:std:2030.5:ns"'
+            b' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
+            b" xsi:type=\"Injected\"/>'>]>"
+            b'<Notification xmlns="urn:ieee:std:2030.5:ns">&r;</Notification>'
+        )
+
+        with caplog.at_level("DEBUG", logger=logger.name):
+            assert validate_notification(n, raw) is True
+
+        assert "Injected" not in caplog.text
+
+    def test_logged_xsi_type_cannot_start_a_new_log_line(self, caplog):
+        raw = NOTIFICATION_WITH_RESOURCE.replace(
+            b'xsi:type="Resource"', b'xsi:type="Resource&#10;FORGED"'
+        )
+        n = parse_notification(NOTIFICATION_WITH_RESOURCE)
+
+        with caplog.at_level("DEBUG", logger=logger.name):
+            validate_notification(n, raw)
+
+        messages = [r.getMessage() for r in caplog.records if r.name == logger.name]
+        assert any("Resource\\nFORGED" in m for m in messages)
+        assert not any("\n" in m for m in messages)
+
     def test_invalid_xml_returns_false(self):
         # Create a notification manually, pass bad raw XML
         n = parse_notification(NOTIFICATION_STATUS_0)

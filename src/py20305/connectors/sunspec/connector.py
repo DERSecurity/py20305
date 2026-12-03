@@ -8,7 +8,8 @@ use the DERCapability and DERSettings element names, status uses the
 DERStatus types, and controls arrive as ``update_<element>`` calls.
 
 A DER is read through models 701 to 705 (and 706, 712 and 713 where the
-device has them), and its state of charge through model 713, 802 or 124. A
+device has them), and its state of charge through model 713, 802 or 124. Its
+ride-through curves are written to models 707 to 710 where it has them. A
 meter is read through models 201 to 204, 211 to 214 or 220; set its ``role``
 to ``site_meter`` or ``der_meter``, and ``power_sign`` when the meter's sign of
 real power is known.
@@ -97,10 +98,29 @@ class SunSpecConnector(BaseConnector):
         values = await self._core.fetch_nameplate()
         # The core read model 702 for the ratings, so the model holds them.
         models = self._core._target.models
-        return convert.nameplate(values, models[702][0] if models.get(702) else None)
+        out = convert.nameplate(values, models[702][0] if models.get(702) else None)
+        return self._without_missing_trip_curves(out, "modesSupported")
 
     async def fetch_configuration(self) -> dict[str, Any]:
-        return convert.settings(await self._core.fetch_configuration())
+        out = convert.settings(await self._core.fetch_configuration())
+        return self._without_missing_trip_curves(out, "modesEnabled")
+
+    def _without_missing_trip_curves(self, values: dict[str, Any], key: str) -> dict[str, Any]:
+        """Clear the ride-through bits of ``values[key]`` for curves the device cannot take.
+
+        Model 702 ``CtrlModes`` states a trip function as a whole, but a device
+        can implement its must-trip curve and not its may-trip one, and a curve it
+        lacks is declined. The server is not offered that control.
+        """
+        modes = values.get(key)
+        if not isinstance(modes, int):
+            return values
+        supported = self._core.trip_curves_supported()
+        for element, curve in convert.TRIP_CURVE.items():
+            if curve not in supported:
+                modes &= ~(1 << convert.TRIP_MODE_BIT[element])
+        values[key] = modes
+        return values
 
     async def fetch_status(self) -> dict[str, Any]:
         status = convert.status(await self._core.fetch_status())

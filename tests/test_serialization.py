@@ -213,6 +213,23 @@ def test_from_xml_truncated_xml_raises_xml_parse_error():
         from_xml(truncated, DeviceCapability)
 
 
+@pytest.mark.parametrize(
+    ("body", "model"),
+    [
+        (b'<Time xmlns="urn:ieee:std:2030.5:ns"><currentTime>1</currentTime>x</Time>', Time),
+        (
+            b'<DeviceCapability xmlns="urn:ieee:std:2030.5:ns" href="/dcap">'
+            b'<TimeLink href="/tm"/>x</DeviceCapability>',
+            DeviceCapability,
+        ),
+    ],
+)
+def test_from_xml_stray_text_after_a_child_raises_xml_parse_error(body, model):
+    """Text between child elements makes xsdata raise TypeError; from_xml wraps it."""
+    with pytest.raises(XmlParseError):
+        from_xml(body, model)
+
+
 def test_xml_parse_error_is_value_error():
     """XmlParseError extends ValueError so callers expecting a generic
     'bad data' exception continue to work without typed handling."""

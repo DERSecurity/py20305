@@ -35,6 +35,7 @@ from lxml import etree
 
 SCHEMA_DIR = Path(__file__).parent / "schemas"
 _XS = "{http://www.w3.org/2001/XMLSchema}"
+_SAFE_PARSER = etree.XMLParser(resolve_entities=False, no_network=True)
 _SEP_NS = "urn:ieee:std:2030.5:ns"
 
 
@@ -180,7 +181,7 @@ def borrowed_items(xml: bytes) -> list[Item]:
     2023 schema does not know: schema validation reports those.
     """
     new = _schema(2023)
-    root = etree.fromstring(xml)
+    root = etree.fromstring(xml, parser=_SAFE_PARSER)
     local = etree.QName(root).localname
     type_id = new.roots.get(local)
     found: list[Item] = []
