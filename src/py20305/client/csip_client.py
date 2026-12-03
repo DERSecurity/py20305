@@ -7,6 +7,7 @@ import contextlib
 import math
 import time
 from collections.abc import Awaitable, Callable, Iterable
+from functools import partial
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
@@ -369,6 +370,8 @@ class CsipClient:
         #: _arm_tariff_timer().
         self._tariff_timer: asyncio.Task[None] | None = None
         self._subscription_manager = subscription_manager
+        if subscription_manager is not None:
+            subscription_manager.on_reestablished = self._on_subscriptions_reestablished
         self._notification_server = notification_server
         self._on_structural_change = on_structural_change
         self._on_rediscovered: Callable[[], Awaitable[None]] | None = None
@@ -665,6 +668,7 @@ class CsipClient:
         """
         if not self._own_end_device:
             manager.maintains_set = False
+        manager.on_reestablished = self._on_subscriptions_reestablished
         self._subscription_manager = manager
         if notification_server is not None:
             self._notification_server = notification_server
@@ -1071,6 +1075,8 @@ class CsipClient:
         if not self._subscription_manager.active_subscriptions:
             return  # nothing to reconcile
         await self._subscription_manager.reconcile_with_server(agg_sub_href)
+        # Reconciliation re-creates a subscription the server dropped.
+        await self._subscription_manager.report_reestablished()
 
     async def _connectivity_probe(self) -> None:
         """Cheap liveness GET, but only when the connection isn't confirmed alive.
@@ -1583,7 +1589,8 @@ class CsipClient:
             s.subscribed_resource for s in mgr.active_subscriptions if s.resource_type == "FSAList"
         }
 
-    async def _do_poll_fsa(self) -> None:
+    async def _do_poll_fsa(self, *, refresh_all: bool = False) -> None:
+        """Refresh the FSA lists; ``refresh_all`` reads the subscribed ones too."""
         logger.debug(
             "Polling fsa: refreshing FSA lists for %d end devices", len(self._state.end_devices)
         )
@@ -1591,12 +1598,14 @@ class CsipClient:
         # polled while its still-subscribed siblings are not. The poll is
         # suppressed only when every FSA list is subscribed, so a run of it then
         # is the backstop poll, which refreshes them all: skipping them would
-        # fetch nothing and miss what a dropped notification carried.
+        # fetch nothing and miss what a dropped notification carried. A read
+        # after a subscription gap refreshes them all too, since the list being
+        # recovered is a subscribed one.
         backstop = "fsa" in self._scheduler.suppressed_keys
         removed_programs = await refresh_function_set_assignments(
             self._http,
             self._state,
-            skip_hrefs=None if backstop else self._subscribed_fsa_hrefs(),
+            skip_hrefs=None if backstop or refresh_all else self._subscribed_fsa_hrefs(),
         )
 
         # Gap 3: cancel events from removed FSA programs (IEEE 8.8.3)
@@ -1607,8 +1616,7 @@ class CsipClient:
             )
             for program_href in removed_programs:
                 self._event_processor.cancel_program(program_href)
-                # Clean up state
-                self._state.der_programs.pop(program_href, None)
+                self._state.forget_program(program_href)
                 await self._event_processor.release_cancelled_program(program_href)
 
     async def _do_poll_derp(self) -> None:
@@ -1644,6 +1652,9 @@ class CsipClient:
             logger.debug("Polling derp: refreshing controls for %d programs", n_progs)
             await self._refresh_controls()
             await self._process_programs(list(self._state.der_programs))
+            # Releases of default values whose program is gone are retried here,
+            # since no pass over a program reaches them when no program is left.
+            await self._event_processor.settle_pending_removals()
             read = self._read_assignment_hrefs()
         # After the lock is released: the host's callback may call
         # set_assignments, which waits for it.
@@ -1892,6 +1903,11 @@ class CsipClient:
             )
             if self._subscription_manager:
                 await self._auto_subscribe()
+                # IEEE 2030.5-2023 §8.9.3.4 g): after a perceived loss of
+                # connectivity, poll the resources of interest, the subscribed
+                # ones included. Their scheduled polls are suppressed, and a
+                # notification sent during the loss never arrived.
+                await self._repoll_subscribed_resources("a recovered connection")
 
     async def _poll_with_404_recovery(
         self,
@@ -2113,6 +2129,66 @@ class CsipClient:
                 # it (poll-only) instead of re-subscribing. Cleared on rediscovery.
                 continue
             await mgr.subscribe(agg_sub_href, resource, rtype)
+        # Reads the resources whose subscription replaced a lost one.
+        await mgr.report_reestablished()
+
+    async def _on_subscriptions_reestablished(self, resources: list[tuple[str, str]]) -> None:
+        """Read each resource whose subscription was just re-established.
+
+        IEEE 2030.5-2023 §8.9.3.4 g): no notification covers a change made while
+        the subscription was missing.
+        """
+        await self._repoll_resources(resources, "a re-established subscription")
+
+    async def _repoll_resources(self, resources: list[tuple[str, str]], reason: str) -> None:
+        """Read each ``(resource, resource type)`` now and act on what it holds.
+
+        A DERControlList or DefaultDERControl is read for its program alone; a
+        DERProgramList, FSAList, EndDeviceList or tariff list by the poll that
+        covers it. While a rediscovery runs, each read is deferred until it
+        finishes. A failure is logged and left to the resource's scheduled poll.
+        """
+        if self._rediscovery_lock.locked():
+            # The rediscovery may already have read these resources before the
+            # change, so read each again once it finishes.
+            for resource, rtype in resources:
+                self._schedule_notification_followup(resource, rtype, after_dedup_window=False)
+            return
+        kinds = {rtype for _resource, rtype in resources}
+        controls = [r for r, t in resources if t in ("DERControlList", "DefaultDERControl")]
+        polls: list[Callable[[], Awaitable[Any]]] = []
+        if "EndDeviceList" in kinds:
+            polls.append(self._do_poll_edev)
+        if "FSAList" in kinds:
+            polls.append(partial(self._do_poll_fsa, refresh_all=True))
+        if "DERProgramList" in kinds:
+            # The full program poll also reads every DERControlList and default.
+            polls.append(self._do_poll_derp)
+            controls = []
+        if kinds & {"TariffProfileList", "TimeTariffIntervalList"}:
+            polls.append(self._do_poll_tariff)
+        for resource in dict.fromkeys(controls):
+            polls.append(partial(self._repoll_control_resource, resource))
+        logger.info("Reading %s after %s", ", ".join(sorted(r for r, _ in resources)), reason)
+        for poll in polls:
+            try:
+                await poll()
+            except Exception:
+                logger.warning("Reading resources after %s failed", reason, exc_info=True)
+
+    async def _repoll_control_resource(self, resource: str) -> None:
+        """Read one program's controls, or every program's when the program is unknown."""
+        if not await self._do_poll_derp_targeted(resource):
+            await self._do_poll_derp()
+
+    async def _repoll_subscribed_resources(self, reason: str) -> None:
+        """Read every resource that has an active subscription."""
+        mgr = self._subscription_manager
+        if mgr is None:
+            return
+        resources = [(s.subscribed_resource, s.resource_type) for s in mgr.active_subscriptions]
+        if resources:
+            await self._repoll_resources(resources, reason)
 
     async def process_notification(self, notification: bytes | Notification) -> bool:
         """Process one notification received by any process acting as this client.
@@ -2382,13 +2458,22 @@ class CsipClient:
             # back to polling the resource (permitted once the sub is inactive per
             # rule r). The suppression persists across rediscovery and is cleared
             # only on a genuine reconnect, so an unrelated rediscovery
-            # can't undo the honoured cancellation. The record is marked under
-            # the URI the client holds it by, which may differ in form from the
-            # notification's.
-            mgr.mark_cancelled(held or notification.subscription_uri)
+            # can't undo the honoured cancellation. The record is looked up and
+            # marked under the URI the client holds it by, which may differ in
+            # form from the notification's.
+            held_uri = held or notification.subscription_uri
+            resource_type = mgr.resource_type_for(held_uri)
+            mgr.mark_cancelled(held_uri)
             mgr.remove_notifications_for(notification.subscribed_resource)
             mgr.suppress_resubscribe(notification.subscribed_resource)
             self._update_poll_suppression()
+            # The resource is polled from here on, but its next scheduled poll
+            # can be a full interval away. Read it now (§8.9.3.4 g).
+            if resource_type is not None:
+                await self._repoll_resources(
+                    [(notification.subscribed_resource, resource_type)],
+                    "a subscription the server cancelled",
+                )
         elif notification.status == STATUS_RESOURCE_MOVED:
             # Resource URI changed -> the server terminated the sub (rule h,
             # status=2). Record the new location for visibility, then rediscover
@@ -2501,9 +2586,7 @@ class CsipClient:
         except Exception:
             if mgr is not None:
                 mgr.forget_notification(subscribed_resource)
-            logger.warning(
-                "Follow-up re-poll for %s failed", subscribed_resource, exc_info=True
-            )
+            logger.warning("Follow-up re-poll for %s failed", subscribed_resource, exc_info=True)
 
     async def _cancel_notification_followups(self) -> None:
         """Cancel the pending follow-up re-polls and wait for them to stop."""

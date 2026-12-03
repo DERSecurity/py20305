@@ -1936,6 +1936,7 @@ async def test_auto_subscribe_warns_once_when_no_sub_link(caplog):
     client = CsipClient("https://example.com")
     client._subscription_manager = MagicMock()
     client._subscription_manager.subscribe = AsyncMock()
+    client._subscription_manager.report_reestablished = AsyncMock()
 
     import logging as _logging
 
@@ -2023,10 +2024,12 @@ class TestSubReconcilePoll:
         mgr = MagicMock()
         mgr.active_subscriptions = [object()]
         mgr.reconcile_with_server = AsyncMock()
+        mgr.report_reestablished = AsyncMock()
         client._subscription_manager = mgr
         client._find_agg_sub_href = MagicMock(return_value="/api/v2/edev/AGG/sub")  # type: ignore[method-assign]
         await client._poll_sub_reconcile()
         mgr.reconcile_with_server.assert_awaited_once_with("/api/v2/edev/AGG/sub")
+        mgr.report_reestablished.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_noop_without_agg_sub_href(self, client: CsipClient):

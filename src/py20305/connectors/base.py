@@ -252,11 +252,21 @@ class BaseConnector:
     # ------------------------------------------------------------------
 
     async def update_op_mod_connect(self, params: dict[str, Any]) -> ConnectorPayload:
-        """Apply or withdraw opModConnect."""
+        """Apply or withdraw opModConnect.
+
+        ``{"enabled": False}`` withdraws the control: return the DER to its own
+        configured connection setting, which for most DER is connected. A
+        device disconnected by an event receives it when the event ends and no
+        DefaultDERControl names opModConnect.
+        """
         return None
 
     async def update_op_mod_energize(self, params: dict[str, Any]) -> ConnectorPayload:
-        """Apply or withdraw opModEnergize."""
+        """Apply or withdraw opModEnergize.
+
+        ``{"enabled": False}`` withdraws the control: return the DER to its own
+        configured energization setting, as for opModConnect.
+        """
         return None
 
     async def update_op_mod_delta_var(self, params: dict[str, Any]) -> ConnectorPayload:

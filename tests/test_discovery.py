@@ -840,6 +840,39 @@ async def test_refresh_derp_prunes_stale_programs():
 
 
 @pytest.mark.asyncio
+async def test_refresh_derp_forgets_the_last_read_default_of_a_pruned_program():
+    """A pruned program's last read default is dropped with it, so a program
+    served again later does not fall back to the old one."""
+    edev = _make_edev("/edev/1")
+    edev.function_set_assignments_list_link = FunctionSetAssignmentsListLink(href="/edev/1/fsa")
+
+    fsa = _make_fsa("/fsa/1", derp_list_href="/fsa/1/derp")
+    derp1 = _make_derp("/derp/1", primacy=5)
+    derp2 = _make_derp("/derp/2", primacy=10)
+
+    client = _MockClient(
+        {
+            "/dcap": _make_dcap(),
+            "/tm": _make_time(),
+            "/edev": _make_edev_list(edev),
+            "/edev/1/fsa": _make_fsa_list(fsa),
+            "/fsa/1/derp": _make_derp_list(derp1, derp2),
+        }
+    )
+
+    state = DiscoveredState()
+    await discover(client, state)  # type: ignore[arg-type]
+    state.last_read_defaults["/derp/1"] = None
+    state.last_read_defaults["/derp/2"] = None
+
+    client._responses["/fsa/1/derp"] = _make_derp_list(derp1)
+    await refresh_der_programs(client, state)  # type: ignore[arg-type]
+
+    assert "/derp/1" in state.last_read_defaults
+    assert "/derp/2" not in state.last_read_defaults
+
+
+@pytest.mark.asyncio
 async def test_refresh_derp_preserves_programs_from_404_fsa():
     """Programs from FSAs returning 404 are preserved (can't verify removal)."""
     edev = _make_edev("/edev/1")
