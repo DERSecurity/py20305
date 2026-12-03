@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Literal
 from aiohttp import web
 from lxml import etree
 
-from py20305._log import get_logger
+from py20305._log import get_logger, one_line
 from py20305.client.connector import SocketPair, socket_pair_of
 from py20305.client.exchange import bounded, endpoint, root_element, validate
 from py20305.client.tls import build_cipher_string
@@ -670,5 +670,9 @@ def validate_notification(notification: Notification, raw_xml: bytes) -> bool:
     # For list resources, the type ends with "List"
     # For non-list resources, it doesn't
     # We validate structural consistency but don't reject unknown types
-    logger.debug("Notification Resource xsi:type=%s for %s", xsi_type, subscribed or "")
+    # Both values come from the peer. The package logger's filter escapes them too,
+    # but static analysis does not follow a logging filter.
+    logger.debug(
+        "Notification Resource xsi:type=%s for %s", one_line(xsi_type), one_line(subscribed or "")
+    )
     return True

@@ -44,7 +44,10 @@ def one_line(text: str) -> str:
     """Return ``text`` with CR and LF escaped, so it cannot start a new log line.
 
     Use it on a value from a peer or a request before it reaches output that is not a
-    package logger, such as a ``print`` or another library's logger.
+    package logger, such as a ``print`` or another library's logger. A package
+    logger's filter escapes its records already; a call that logs a peer value
+    through one still uses this function where static analysis has to see the
+    value escaped. Escaping twice changes nothing.
     """
     return text.replace("\r", "\\r").replace("\n", "\\n")
 

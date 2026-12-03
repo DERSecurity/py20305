@@ -293,9 +293,10 @@ def report(
     if exc_info is True:
         exc = sys.exc_info()[1]
     # The message goes to the logger without arguments, so a "%" in it is not
-    # interpolated. The package logger's filter appends the traceback and escapes
-    # CR and LF.
-    _logger.log(log_level, message, exc_info=exc)
+    # interpolated. It is escaped here as well as by the package logger's filter,
+    # which appends the traceback and escapes CR and LF: static analysis does not
+    # follow a logging filter, and escaping twice changes nothing.
+    _logger.log(log_level, one_line(message), exc_info=exc)
     store = _store
     if store is None:
         return
