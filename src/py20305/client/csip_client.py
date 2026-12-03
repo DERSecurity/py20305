@@ -2107,13 +2107,33 @@ class CsipClient:
                 mgr.forget_notification(notification.subscribed_resource)
                 raise
         elif notification.status == STATUS_CANCELLED:
+            held = (
+                mgr.held_subscription(
+                    notification.subscription_uri, notification.subscribed_resource
+                )
+                if notification.subscription_uri
+                else None
+            )
+            if notification.subscription_uri and held is None:
+                # Not a subscription this client holds: one it DELETEd itself (a
+                # server that removes a subscription sends status=1 even then),
+                # or a URI the client holds for another resource. Nothing of the
+                # client's was cancelled, so nothing is suppressed.
+                logger.info(
+                    "Ignoring status=1 for %s: %s is not a subscription this client holds",
+                    notification.subscribed_resource,
+                    notification.subscription_uri,
+                )
+                return False
             # Server cancelled with no further info (rule n, status=1). Honour it:
             # stop treating the sub as active and DON'T auto-re-subscribe -- fall
             # back to polling the resource (permitted once the sub is inactive per
             # rule r). The suppression persists across rediscovery and is cleared
             # only on a genuine reconnect, so an unrelated rediscovery
-            # can't undo the honoured cancellation.
-            mgr.mark_cancelled(notification.subscription_uri)
+            # can't undo the honoured cancellation. The record is marked under
+            # the URI the client holds it by, which may differ in form from the
+            # notification's.
+            mgr.mark_cancelled(held or notification.subscription_uri)
             mgr.remove_notifications_for(notification.subscribed_resource)
             mgr.suppress_resubscribe(notification.subscribed_resource)
             self._update_poll_suppression()

@@ -259,6 +259,98 @@ class TestHandleNotification:
         assert sub_manager.resubscribe_suppressed("/edev/1/fsa") is True
 
     @pytest.mark.asyncio
+    async def test_status_1_for_a_subscription_the_client_cancelled_is_ignored(
+        self, client: CsipClient, sub_manager: SubscriptionManager, mock_http: AsyncMock
+    ):
+        """A server may answer the client's own DELETE with a status=1
+        notification (IEEE 2030.5 8.6.3.4: a server that removes a subscription
+        sends one). The client ended that subscription, so the notification is
+        not a server cancellation to honor: the resource stays subscribable."""
+        state = await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+        assert state is not None
+        assert await sub_manager.cancel(state.subscription_uri)
+
+        notification = MagicMock(spec=Notification)
+        notification.status = 1
+        notification.subscribed_resource = "/edev/1/fsa"
+        notification.subscription_uri = state.subscription_uri
+
+        await client._handle_notification(notification)
+        assert sub_manager.resubscribe_suppressed("/edev/1/fsa") is False
+
+    @pytest.mark.asyncio
+    async def test_status_1_with_an_absolute_uri_cancels_a_subscription_held_by_its_path(
+        self, client: CsipClient, sub_manager: SubscriptionManager, mock_http: AsyncMock
+    ):
+        """The client holds the subscription under the path its Location gave,
+        and the server names it with an absolute subscriptionURI: the same
+        subscription, so the cancellation is honored."""
+        await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+
+        notification = MagicMock(spec=Notification)
+        notification.status = 1
+        notification.subscribed_resource = "/edev/1/fsa"
+        notification.subscription_uri = "https://example.com:8443/edev/1/sub/1"
+
+        await client._handle_notification(notification)
+        assert sub_manager.active_subscriptions == []
+        assert sub_manager.resubscribe_suppressed("/edev/1/fsa") is True
+
+    @pytest.mark.asyncio
+    async def test_status_1_with_a_path_cancels_a_subscription_held_by_an_absolute_uri(
+        self, client: CsipClient, sub_manager: SubscriptionManager, mock_http: AsyncMock
+    ):
+        """The reverse: the subscription is held under an absolute URI and the
+        server names it by its path."""
+        mock_http.post = AsyncMock(return_value="https://example.com:8443/edev/1/sub/1")
+        await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+
+        notification = MagicMock(spec=Notification)
+        notification.status = 1
+        notification.subscribed_resource = "/edev/1/fsa"
+        notification.subscription_uri = "/edev/1/sub/1"
+
+        await client._handle_notification(notification)
+        assert sub_manager.active_subscriptions == []
+        assert sub_manager.resubscribe_suppressed("/edev/1/fsa") is True
+
+    @pytest.mark.asyncio
+    async def test_status_1_with_an_absolute_uri_for_a_subscription_the_client_cancelled_is_ignored(
+        self, client: CsipClient, sub_manager: SubscriptionManager, mock_http: AsyncMock
+    ):
+        """The answer to the client's own DELETE names the subscription with an
+        absolute URI: still not a subscription the client holds."""
+        state = await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+        assert state is not None
+        assert await sub_manager.cancel(state.subscription_uri)
+
+        notification = MagicMock(spec=Notification)
+        notification.status = 1
+        notification.subscribed_resource = "/edev/1/fsa"
+        notification.subscription_uri = "https://example.com:8443/edev/1/sub/1"
+
+        await client._handle_notification(notification)
+        assert sub_manager.resubscribe_suppressed("/edev/1/fsa") is False
+
+    @pytest.mark.asyncio
+    async def test_status_1_naming_another_resource_s_subscription_is_ignored(
+        self, client: CsipClient, sub_manager: SubscriptionManager, mock_http: AsyncMock
+    ):
+        """The client holds the URI for a different resource, as after a server
+        handed a number out again: the notification does not cancel a
+        subscription the client holds, so nothing is suppressed or cancelled."""
+        await sub_manager.subscribe("/edev/1/sub", "/edev/1/der", "DERList")
+
+        notification = MagicMock(spec=Notification)
+        notification.status = 1
+        notification.subscribed_resource = "/edev/1/fsa"
+        notification.subscription_uri = "/edev/1/sub/1"
+
+        await client._handle_notification(notification)
+        assert sub_manager.resubscribe_suppressed("/edev/1/fsa") is False
+        assert [s.subscribed_resource for s in sub_manager.active_subscriptions] == ["/edev/1/der"]
+
+    @pytest.mark.asyncio
     async def test_cancellation_after_change_is_not_deduped(
         self, client: CsipClient, sub_manager: SubscriptionManager, mock_http: AsyncMock
     ):

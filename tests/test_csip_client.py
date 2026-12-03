@@ -1101,6 +1101,8 @@ def client_with_sub_mgr() -> CsipClient:
     # (these tests exercise the path-based routing).
     mgr.resource_type_for.return_value = None
     mgr.followup_delay.return_value = None
+    # The client holds each subscription a notification names, under that URI.
+    mgr.held_subscription.side_effect = lambda subscription_uri, _resource: subscription_uri
     client._subscription_manager = mgr
     return client
 
