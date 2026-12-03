@@ -142,6 +142,35 @@ class DdercTracker:
             mrid=mrid, primacy=primacy, modes=modes, content=content
         )
 
+    def forget(self, lfdi: bytes, derp_path: str) -> None:
+        """Forget what the default of ``derp_path`` applied to ``lfdi``.
+
+        Called when the program no longer serves a default, so a record of its
+        writes cannot hold back a lower-priority default or the same default
+        when it returns.
+        """
+        self._applied.pop((lfdi, derp_path), None)
+
+    def forget_modes(self, lfdi: bytes, derp_path: str, modes: frozenset[str]) -> None:
+        """Drop ``modes`` from what the default of ``derp_path`` applied to ``lfdi``.
+
+        Called when the server removes those values from the default. An entry
+        left with no modes is dropped; one that recorded no modes is dropped
+        too, since what it covered is unknown.
+        """
+        key = (lfdi, derp_path)
+        entry = self._applied.get(key)
+        if entry is None:
+            return
+        if entry.modes is None:
+            del self._applied[key]
+            return
+        remaining = entry.modes - modes
+        if remaining:
+            entry.modes = remaining
+        else:
+            del self._applied[key]
+
     def clear_devices(self, lfdis: set[bytes]) -> None:
         """Clear all tracking state for a set of devices across all programs.
 

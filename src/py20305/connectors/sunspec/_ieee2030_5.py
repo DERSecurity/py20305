@@ -351,12 +351,16 @@ def _negative(value: Any) -> Any:
 #: injecting (bit 5) and absorbing (bit 4), both written through model 704.
 #: Frequency-Watt is applied as the model 711 droop, opModFreqDroop (bit 8).
 #: Each trip function is the ride-through curves of its model (707 to 710).
+#: The model 704 active power setpoint carries opModFixedW, opModTargetW and
+#: opModDeltaW, and its reactive power setpoint opModFixedVar, opModTargetVar
+#: and opModDeltaVar; the connector clears the target and delta bits for a
+#: device without the absolute setpoint register they need.
 #: Dynamic reactive current and scheduling have no control the connector
 #: applies, so no bit is reported for them.
 _CTRL_MODE_BITS: dict[int, tuple[int, ...]] = {
     0: (20,),  # MAX_W -> opModMaxLimW
-    1: (7,),  # FIXED_W -> opModFixedW
-    2: (6,),  # FIXED_VAR -> opModFixedVar
+    1: (7, 22, 28),  # FIXED_W -> opModFixedW, opModTargetW, opModDeltaW
+    2: (6, 21, 27),  # FIXED_VAR -> opModFixedVar, opModTargetVar, opModDeltaVar
     3: (4, 5),  # FIXED_PF -> opModFixedPFAbsorbW, opModFixedPFInjectW
     4: (23,),  # VOLT_VAR -> opModVoltVar
     5: (8,),  # FREQ_WATT -> opModFreqDroop
@@ -461,6 +465,16 @@ CORE_METHOD: dict[str, str] = {
     "opModFixedPFAbsorbW": "update_const_pf",
     "opModFixedW": "update_fixed_w",
     "opModTargetW": "update_target_w",
+    "opModTargetVar": "update_target_var",
+    "opModDeltaW": "update_delta_w",
+    "opModDeltaVar": "update_delta_var",
+    "opModMaxLimPctWAbsorb": "update_p_lim_pct_abs",
+    "opModMaxLimVarInject": "update_setting_limit",
+    "opModMaxLimVarAbsorb": "update_setting_limit",
+    "opModMaxLimPctVarInject": "update_setting_limit",
+    "opModMaxLimPctVarAbsorb": "update_setting_limit",
+    "opModMaxLimPctVAInject": "update_setting_limit",
+    "opModMaxLimPctVAAbsorb": "update_setting_limit",
     "opModGenLimW": "update_gen_lim",
     "opModLoadLimW": "update_load_lim",
     "opModConnect": "update_connect",
@@ -511,6 +525,23 @@ TRIP_MODE_BIT: dict[str, int] = {
     "opModLVRTMustTrip": 19,
 }
 
+#: The DERControlType bits of the controls that need model 704's absolute
+#: active (reactive) power setpoint: opModTargetW and opModDeltaW
+#: (opModTargetVar and opModDeltaVar).
+TARGET_W_MODE_BITS: tuple[int, ...] = (22, 28)
+TARGET_VAR_MODE_BITS: tuple[int, ...] = (21, 27)
+
+#: The model 702 setting each IEEE 2030.5-2023 var and VA limit lowers, by its
+#: DERControlType2 bit (IEEE 2030.5-2023, DERControlType2).
+SETTING_LIMIT_MODE2_BIT: dict[int, str] = {
+    0: "VAChaRteMax",  # opModMaxLimPctVAAbsorb
+    1: "VAMax",  # opModMaxLimPctVAInject
+    2: "VarMaxAbs",  # opModMaxLimPctVarAbsorb
+    3: "VarMaxInj",  # opModMaxLimPctVarInject
+    5: "VarMaxAbs",  # opModMaxLimVarAbsorb
+    6: "VarMaxInj",  # opModMaxLimVarInject
+}
+
 #: The core parameters that turn each function off.
 DISABLE: dict[str, dict[str, Any]] = {
     "update_qv": {"qv_mode_enable": 0},
@@ -523,6 +554,10 @@ DISABLE: dict[str, dict[str, Any]] = {
     "update_const_q": {"const_q_mode_enable": 0},
     "update_fixed_w": {"WSetEna": 0},
     "update_target_w": {"mode_enable": 0},
+    "update_target_var": {"mode_enable": 0},
+    "update_delta_w": {"mode_enable": 0},
+    "update_delta_var": {"mode_enable": 0},
+    "update_p_lim_pct_abs": {"mode_enable": 0},
     "update_gen_lim": {"gen_lim_mode_enable": 0},
     "update_load_lim": {"load_lim_mode_enable": 0},
 }
@@ -676,7 +711,41 @@ def _core_params(method: str, value: Any) -> dict[str, Any]:
         return {"WSetEna": 1, "WSetMod": 0, "WSet": value / 100}
     if method == "update_target_w":
         return {"mode_enable": 1, "watts": _scaled(value)}
+    if method == "update_target_var":
+        return {"mode_enable": 1, "vars": _scaled(value)}
+    if method in ("update_delta_w", "update_delta_var"):
+        # An ActivePowerDeltaControlType (ReactivePowerDeltaControlType): the
+        # change, with the DeltaBidirectionalType that says whether it may cross
+        # zero (default 0, MAY).
+        return {
+            "mode_enable": 1,
+            "delta": _scaled(value),
+            "bidirectional": value.get("bidirectional", 0) if isinstance(value, Mapping) else 0,
+        }
+    if method == "update_p_lim_pct_abs":
+        # PerCent, in hundredths; the core takes percent.
+        return {"mode_enable": 1, "pct": value / 100}
     raise KeyError(method)
+
+
+def _setting_limit_params(element: str, value: Any) -> dict[str, Any]:
+    """Return the core's parameters for a reactive or apparent power limit.
+
+    opModMaxLimVarInject and opModMaxLimVarAbsorb are UnsignedReactivePower, in
+    var. The percent var limits are UnsignedFixedVar: a PerCent with the
+    DERUnitRefType of its base. The percent VA limits are a PerCent of
+    %setMaxVA (inject) or %setMaxChargeRateVA (absorb). PerCent is in
+    hundredths; the core takes percent.
+    """
+    params: dict[str, Any] = {"element": element, "mode_enable": 1}
+    if element in ("opModMaxLimVarInject", "opModMaxLimVarAbsorb"):
+        params["amount"] = _scaled(value)
+    elif element in ("opModMaxLimPctVarInject", "opModMaxLimPctVarAbsorb"):
+        params["pct"] = value.get("value", 0) / 100
+        params["ref_type"] = value.get("refType")
+    else:
+        params["pct"] = value / 100
+    return params
 
 
 class Controls:
@@ -723,6 +792,10 @@ class Controls:
                 "element": element,
                 "curves": {name: copy.deepcopy(points) for name, points in parts.items()},
             }
+        if method == "update_setting_limit":
+            if not enabled:
+                return method, {"element": element, "mode_enable": 0}
+            return method, _setting_limit_params(element, value)
         if not enabled:
             return method, dict(DISABLE[method])
         if params.get("rampTms") is not None and not self._ramp_noted:
@@ -738,6 +811,9 @@ class Controls:
 __all__ = [
     "CORE_METHOD",
     "DISABLE",
+    "SETTING_LIMIT_MODE2_BIT",
+    "TARGET_VAR_MODE_BITS",
+    "TARGET_W_MODE_BITS",
     "TRIP_CURVE",
     "TRIP_CURVES",
     "TRIP_MODE_BIT",

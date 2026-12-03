@@ -62,10 +62,15 @@ What it reports:
   with `rtgMaxA` from the current rating. The device's `CtrlModes` bits are
   reported as the DERControlType bitmap of the controls the connector applies
   for each function (fixed power factor is both `opModFixedPFAbsorbW` and
-  `opModFixedPFInjectW`, frequency-watt is `opModFreqDroop`, and each trip
-  function is its ride-through curves, those the device implements in a
-  writable curve set); functions with no such control, dynamic reactive
-  current and scheduling, set no bit. The
+  `opModFixedPFInjectW`, frequency-watt is `opModFreqDroop`, fixed active power
+  is `opModFixedW`, `opModTargetW` and `opModDeltaW`, fixed reactive power is
+  `opModFixedVar`, `opModTargetVar` and `opModDeltaVar`, and each trip function
+  is its ride-through curves, those the device implements in a writable curve
+  set). The target and delta bits are left out for a device without model
+  704's absolute setpoint register. Functions with no such control, dynamic
+  reactive current and scheduling, set no bit. The DERControlType2 limits are
+  offered for the model 702 settings the device implements with a non-zero
+  rating. The
   operating categories are reported as IEEE 2030.5 numbers them, from 1 with 0
   meaning not specified (`rtgNormalCategory` 1 is Category A, `rtgAbnormalCategory`
   1 is Category I), so SunSpec category A is 1, not 0.
@@ -83,12 +88,23 @@ What it reports:
   read's time and can lag the status poll by up to one monitoring interval.
 
 What it applies: the volt-var, volt-watt and watt-var curves, `opModMaxLimW`
-and its inject and absorb forms, `opModFixedW`, `opModTargetW`,
-`opModFixedVar`, the two fixed power factors, `opModFreqDroop`, the CSIP-AUS
-generation and load limits, `opModConnect` / `opModEnergize` through the
-model 703 enter-service permit, and the voltage and frequency ride-through
-curves (the must-trip, may-trip and momentary-cessation curves, models 707 to
-710). Any other element is unsupported by design.
+and its inject and absorb forms, `opModMaxLimPctWAbsorb`, `opModFixedW`,
+`opModTargetW`, `opModDeltaW`, `opModFixedVar`, `opModTargetVar`,
+`opModDeltaVar`, the reactive and apparent power limits (`opModMaxLimVarInject`,
+`opModMaxLimVarAbsorb`, `opModMaxLimPctVarInject`, `opModMaxLimPctVarAbsorb`,
+`opModMaxLimPctVAInject`, `opModMaxLimPctVAAbsorb`), the two fixed power
+factors, `opModFreqDroop`, the CSIP-AUS generation and load limits,
+`opModConnect` / `opModEnergize` through the model 703 enter-service permit,
+and the voltage and frequency ride-through curves (the must-trip, may-trip and
+momentary-cessation curves, models 707 to 710).
+
+`opModFreqWatt`, `opModWattPF`, `opModTargetV`, `opModFixedV`,
+`opModGridConnectPermit` and `opModIslandPermit` are not supported, because no
+SunSpec DER model expresses them. A frequency-watt curve gives the active power
+output as a percent of `setMaxW` at each frequency, while the model 711 droop
+changes power relative to the output before the frequency deviation, so the two
+agree only at full output. The SunSpec DER models have no voltage setpoint, no
+watt-power factor curve and no reconnection or islanding permission.
 
 A control the device cannot take is declined, so the server is told the control
 is not supported (IEEE 2030.5 Table 31 status 251) and no register or enable
@@ -144,6 +160,58 @@ points than the device holds, is refused before anything is written (status
 counts as not fitting. IEEE
 2030.5 has no momentary-cessation control for frequency, so the frequency
 models' momentary-cessation curve is left as the device has it.
+
+`opModTargetVar` is written to model 704 `VarSet` in the `VARS` mode of
+`VarSetMod`, with reactive power priority, and then enabled; its sign is IEEE
+2030.5's, positive when the DER delivers vars. Model 704 has one active power
+setpoint, shared by `opModFixedW`, `opModTargetW` and `opModDeltaW`, and one
+reactive power setpoint, shared by `opModFixedVar`, `opModTargetVar` and
+`opModDeltaVar`. A setpoint is written before its enable is raised. When one of
+these controls is withdrawn while another still holds the setpoint, as when an
+event ends over a default control, the remaining control's setpoint is written
+again and the enable stays raised; the enable is lowered when the last one is
+withdrawn. Which controls hold a setpoint is recorded in memory as they are
+applied. A client that restarts, or takes a device over from another process,
+starts with no record for controls it did not apply itself, so withdrawing one
+control then lowers the enable even if another such control is still in force,
+until that control is applied again.
+
+`opModDeltaW` and `opModDeltaVar` change power "relative to the current active
+(reactive) power input or output at the time the DERControl begins" (IEEE
+2030.5-2023). The connector reads model 701 `W` (`Var`) when the control
+starts, adds the delta, and writes the sum as an absolute setpoint, as for
+`opModTargetW` (`opModTargetVar`). Applying the same delta again reuses the
+starting reading, so the delta is not added twice; a different delta starts
+from a new reading. A `bidirectional` of 2 (SHALL NOT) stops the setpoint at
+zero rather than let it switch the DER between absorbing and delivering. The
+starting reading is held in memory, so a restart during the control takes a new
+one at the next apply. The connector is not told which event a control belongs
+to, so an event that supersedes another with the same delta, without the first
+being withdrawn, keeps the first event's starting reading.
+
+`opModMaxLimPctWAbsorb` is a percent of `setMaxChargeRateW`, which is
+`WChaRteMax`. The connector takes the percent of the `WChaRteMax` the device had
+before the first charge limit in force, held to `WChaRteMaxRtg`, and records the
+result with `opModMaxLimWAbsorb` and CSIP-AUS `opModLoadLimW` on `WChaRteMax`,
+where the lowest applies.
+
+The reactive and apparent power limits lower a model 702 setting while they are
+in force: `opModMaxLimVarInject` and `opModMaxLimPctVarInject` lower `VarMaxInj`,
+`opModMaxLimVarAbsorb` and `opModMaxLimPctVarAbsorb` lower `VarMaxAbs`,
+`opModMaxLimPctVAInject` lowers `VAMax` (a percent of `setMaxVA`) and
+`opModMaxLimPctVAAbsorb` lowers `VAChaRteMax` (a percent of
+`setMaxChargeRateVA`). A percent var limit takes its base from its `refType`:
+`%setMaxW` is `WMax`, `%setMaxVar` is `VarMaxInj` and `%setMaxVA` is `VAMax`;
+`%statVarAvail` changes with the DER's output, so a percent of it is declined. A
+percent base is the device's own setting, held to its rating; a setting of zero
+is kept as zero. Two limits on one
+setting hold the lower, and no limit raises the setting above the device's own
+value. The device's own value is recorded before the first write and written
+back when the last limit on the setting clears. That record is held in memory:
+after a restart during such a limit, the clear leaves the setting as it is,
+because writing the rating could raise it above what the installation set. A
+device without the setting, or with a zero rating, declines the control (status
+251).
 
 `opModMaxLimWInject` is written to the device's discharge rate limit and
 mirrored onto its maximum active power (`WMax`), which some devices honor
@@ -451,9 +519,19 @@ A control that names a curve the client does not hold withdraws that element
 the element too: IEEE 2030.5-2023 says a disabled DERControl mode "follows the
 rules and guidelines as if the DERControl Mode were not disabled", so it takes
 part in event precedence like any other and then withdraws the mode.
-When an event ends, the client withdraws each element it set that the
-DefaultDERControl does not carry, except connect, energize and the permits:
-ending an event that disconnected a device is not an order to reconnect it.
+When an event ends, the client withdraws each element it set that no
+DefaultDERControl carries, connect, energize and the permits included. IEEE
+2030.5-2023 §10.10.4.2.1 manages a mode with no active event by the default
+control, and the CSIP implementation guide (§4.4.2) has the DER revert to its
+own default setting where no DefaultDERControl names the mode. A withdrawn
+`opModConnect` or `opModEnergize` (`{"enabled": False}`) therefore means
+"return to the device's own configured setting", which for most DER is
+connected: a device an event disconnected does not stay disconnected after the
+event ends.
+
+When the server removes a value from a DefaultDERControl, the client stops
+applying it at once. The mode falls to the default of the next program that
+names it, or is withdrawn when none does.
 
 ### Configuring a device
 

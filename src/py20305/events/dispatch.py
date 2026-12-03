@@ -37,13 +37,16 @@ class ControlDispatcher(Protocol):
         *,
         origin: str = CommandOrigin.DDERC_REAPPLY,
         cause_mrid: bytes | None = None,
-    ) -> None:
+    ) -> bool | None:
         """Apply default DER control (DDERC fallback) to a device.
 
         ``origin`` says why the default is being applied -- an event ending and
         an upstream outage land on the same write and read very differently in
         an audit trail. ``cause_mrid`` names the event whose end brought the
         default back, or ``None`` when no single event did.
+
+        May return False when a command gate refused a write, so the caller
+        tries again later. True or None means the write went through.
         """
         ...
 
@@ -81,8 +84,11 @@ class ControlDispatcher(Protocol):
         *,
         origin: str = CommandOrigin.DDERC_REAPPLY,
         cause_mrid: bytes | None = None,
-    ) -> None:
-        """Apply DDERC directly to a device identified by LFDI."""
+    ) -> bool | None:
+        """Apply DDERC directly to a device identified by LFDI.
+
+        The result is read as for :meth:`apply_default_control`.
+        """
         ...
 
     async def clear_control_by_lfdi(
@@ -105,12 +111,15 @@ class ControlDispatcher(Protocol):
         modes: frozenset[str],
         *,
         cause_mrid: bytes | None = None,
-    ) -> None:
+    ) -> bool | None:
         """Disable the named modes on a device at the end of an event.
 
         ``modes`` are the names the event processor tracks (DERControlBase
         field names and CSIP-AUS limit element names); ``cause_mrid`` names
         the event that ended.
+
+        May return False when a command gate refused a write, so the caller
+        tries again later. True or None means the write went through.
         """
         ...
 
@@ -120,7 +129,7 @@ class ControlDispatcher(Protocol):
         modes: frozenset[str],
         *,
         cause_mrid: bytes | None = None,
-    ) -> None:
+    ) -> bool | None:
         """The by-LFDI counterpart of ``disable_modes``."""
         ...
 

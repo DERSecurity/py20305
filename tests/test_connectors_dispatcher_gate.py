@@ -420,3 +420,37 @@ class TestDisabledElement:
         )
 
         assert connector.seen == [{"enabled": True, "value": 2500}, {"enabled": False}]
+
+
+class TestRefusalIsReported:
+    """A refused default-control write or withdrawal says so, so the caller can try again."""
+
+    @pytest.mark.asyncio
+    async def test_a_refused_withdrawal_returns_false(self) -> None:
+        connector = _Implements()
+        dispatcher = _dispatcher(connector, _Gate(denied=CommandOrigin.EVENT_END))
+
+        assert await dispatcher.disable_modes("/edev/1", frozenset({"op_mod_fixed_w"})) is False
+        assert connector.seen == []
+
+    @pytest.mark.asyncio
+    async def test_a_permitted_withdrawal_returns_true(self) -> None:
+        connector = _Implements()
+        dispatcher = _dispatcher(connector, _Gate(denied="someone_else"))
+
+        assert await dispatcher.disable_modes("/edev/1", frozenset({"op_mod_fixed_w"})) is True
+        assert connector.seen == [{"enabled": False}]
+
+    @pytest.mark.asyncio
+    async def test_a_refused_default_control_returns_false(self) -> None:
+        from py20305.models.sep.sep import DefaultDercontrol
+
+        connector = _Implements()
+        dispatcher = _dispatcher(connector, _Gate(denied=CommandOrigin.DDERC_REAPPLY))
+        default = DefaultDercontrol(
+            m_rid=MRidtype(value=b"\x02" * 16),
+            dercontrol_base=DercontrolBase(op_mod_fixed_w=SignedPerCentControlType(value=2500)),
+        )
+
+        assert await dispatcher.apply_default_control("/edev/1", default, []) is False
+        assert connector.seen == []
