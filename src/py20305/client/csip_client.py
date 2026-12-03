@@ -3022,6 +3022,9 @@ class CsipClient:
                         for removed in all_removed:
                             self._event_processor.cancel_program(removed)
                             await self._event_processor.release_cancelled_program(removed)
+                            # clear() keeps the last read defaults for programs still
+                            # served, so a program that is gone drops its own here.
+                            self._state.forget_program(removed)
                         await self._event_processor.release_withdrawn_devices(withdrawn_pairs)
                         # Re-fetch DER controls before processing: data from discover() may be
                         # stale if controls were written during subscription reconciliation.
