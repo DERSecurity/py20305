@@ -27,7 +27,7 @@ jobs:
           activate-environment: true
       - run: uv sync --locked --extra dev
       - name: ruff
-        run: ruff check src tests examples scripts
+        run: ruff check src tests examples scripts fuzz
       - name: mypy
         run: mypy src/py20305
       - name: changelog fragments
@@ -62,7 +62,7 @@ jobs:
       - name: pytest
         run: >-
           pytest tests -q
-          --cov=py20305 --cov-report=term --cov-report=xml
+          --cov=py20305 --cov-branch --cov-report=term --cov-report=xml
           --junitxml=junit.xml
       - name: Upload reports
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'

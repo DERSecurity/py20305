@@ -663,6 +663,16 @@ class TestProfileQuestions:
     def test_borrowed_items_of_a_clean_2018_payload_are_empty(self) -> None:
         assert borrowed_items(_payloads(P2018)["DERStatus"]) == []
 
+    def test_borrowed_items_does_not_expand_a_declared_entity_into_elements(self) -> None:
+        plain = f"<DERSettings {NS}><modesEnabled2>00</modesEnabled2></DERSettings>".encode()
+        via_entity = (
+            '<!DOCTYPE DERSettings [<!ENTITY m "<modesEnabled2>00</modesEnabled2>">]>'
+            f"<DERSettings {NS}>&m;</DERSettings>"
+        ).encode()
+
+        assert borrowed_items(plain) == [new_item("DERSettings", "modesEnabled2")]
+        assert borrowed_items(via_entity) == []
+
 
 def test_the_schema_files_are_the_bundled_ones() -> None:
     assert Path(SCHEMA_DIR / "sep2_schema_2018.xsd").is_file()

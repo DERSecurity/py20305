@@ -109,6 +109,13 @@ _MAX_REDISCOVERY_PASSES = 5
 # How often a deferred notification re-poll checks whether rediscovery finished.
 _REDISCOVERY_WAIT_INTERVAL_S = 0.1
 
+# Delay before retrying a rediscovery that failed partway, doubled after each
+# failed retry up to the maximum. A failed pass leaves the state partial, and
+# DERProgram polls do not prune programs until a rediscovery completes, so the
+# client keeps retrying rather than waiting for a notification or a reconnect.
+_REDISCOVERY_RETRY_INITIAL_S = 30.0
+_REDISCOVERY_RETRY_MAX_S = 600.0
+
 # Longest sleep of the tariff boundary timer between clock checks. Re-checking
 # lets a wall-clock step or a new server time offset move the firing time.
 _TARIFF_TIMER_TICK_S = 1.0
@@ -250,6 +257,11 @@ class CsipClient:
         self._aggregation_reads: dict[str, float] = {}
         self._shutdown_event = asyncio.Event()
         self._rediscovery_lock = asyncio.Lock()
+        #: Held by a DERProgram refresh and by rediscovery while it clears and
+        #: rebuilds the discovered state. A refresh run on a partly rebuilt
+        #: state sees only the EndDevices walked so far, so it would prune the
+        #: programs of the rest and cancel events the server still serves.
+        self._program_state_lock = asyncio.Lock()
         self._state_ready = asyncio.Event()
         self._state_ready.set()  # state is valid initially
         self._dispatcher: ControlDispatcher = dispatcher or NullDispatcher()
@@ -349,6 +361,12 @@ class CsipClient:
         #: Set when trigger_rediscovery() is called while rediscovery is already running.
         #: The running rediscovery will loop once more after completing.
         self._rediscovery_pending = False
+        #: Timer task that retries a failed rediscovery, and the delay before it.
+        self._rediscovery_retry_task: asyncio.Task[None] | None = None
+        self._rediscovery_retry_delay = _REDISCOVERY_RETRY_INITIAL_S
+        #: Programs held before the last rediscovery that rebuilt the state.
+        #: Kept across failed passes, so a later pass compares against them.
+        self._programs_before_rediscovery: set[str] = set()
         #: One-shot guard for the "no SubscriptionListLink anywhere" warning.
         #: ``_auto_subscribe`` is called on every poll (default 900s) and after every
         #: rediscovery; without this guard a server that never exposes the link would
@@ -1402,25 +1420,44 @@ class CsipClient:
                 await self._event_processor.release_cancelled_program(program_href)
 
     async def _do_poll_derp(self) -> None:
-        logger.debug(
-            "Polling derp: refreshing DER programs for %d end devices", len(self._state.end_devices)
-        )
-        withdrawn: list[tuple[str, str]] = []
-        removed_programs = (
-            await refresh_der_programs(self._http, self._state, withdrawn=withdrawn) or []
-        )
-        for program_href in removed_programs:
-            self._event_processor.cancel_program(program_href)
-            await self._event_processor.release_cancelled_program(program_href)
-        await self._event_processor.release_withdrawn_devices(withdrawn)
-        n_progs = len(self._state.der_programs)
-        logger.debug("Polling derp: refreshing controls for %d programs", n_progs)
-        await refresh_der_controls(self._http, self._state)
-        for href in list(self._state.der_programs):
-            await self._event_processor.process_controls(href)
-        # Releases of default values whose program is gone are retried here,
-        # since no pass over a program reaches them when no program is left.
-        await self._event_processor.settle_pending_removals()
+        """Refresh the DER programs and their controls, then process the controls.
+
+        Waits for a running rediscovery to finish rebuilding the state first.
+        After a failed rediscovery the state is partial, so the programs are not
+        refreshed or pruned: only the controls of the programs already known are.
+        """
+        async with self._program_state_lock:
+            if self._rediscovery_error is not None:
+                # The last rediscovery failed partway, so the state holds only
+                # the EndDevices it walked. Pruning on it would cancel the
+                # events of programs on the rest. Leave program removal to the
+                # next rediscovery that completes; a failed one is retried on a
+                # timer (_schedule_rediscovery_retry).
+                logger.debug(
+                    "Polling derp: last rediscovery failed; refreshing the controls of "
+                    "known programs without pruning programs"
+                )
+            else:
+                logger.debug(
+                    "Polling derp: refreshing DER programs for %d end devices",
+                    len(self._state.end_devices),
+                )
+                withdrawn: list[tuple[str, str]] = []
+                removed_programs = (
+                    await refresh_der_programs(self._http, self._state, withdrawn=withdrawn) or []
+                )
+                for program_href in removed_programs:
+                    self._event_processor.cancel_program(program_href)
+                    await self._event_processor.release_cancelled_program(program_href)
+                await self._event_processor.release_withdrawn_devices(withdrawn)
+            n_progs = len(self._state.der_programs)
+            logger.debug("Polling derp: refreshing controls for %d programs", n_progs)
+            await refresh_der_controls(self._http, self._state)
+            for href in list(self._state.der_programs):
+                await self._event_processor.process_controls(href)
+            # Releases of default values whose program is gone are retried here,
+            # since no pass over a program reaches them when no program is left.
+            await self._event_processor.settle_pending_removals()
 
     async def _do_poll_tariff(self) -> None:
         """Pricing poll: re-walk the tariff tree, then relay any active-interval
@@ -1492,27 +1529,29 @@ class CsipClient:
         Returns True if a targeted refresh was performed, False if the
         resource could not be resolved to a known program (caller should
         fall back to full re-poll). ``strict`` raises a failed fetch instead
-        of skipping it.
+        of skipping it. Waits for a running rediscovery to finish rebuilding
+        the state first.
         """
-        program_href = self._state.find_program_for_resource(subscribed_resource)
-        if program_href is None:
-            logger.warning(
-                "Cannot resolve %s to a known program, falling back to full re-poll",
+        async with self._program_state_lock:
+            program_href = self._state.find_program_for_resource(subscribed_resource)
+            if program_href is None:
+                logger.warning(
+                    "Cannot resolve %s to a known program, falling back to full re-poll",
+                    subscribed_resource,
+                )
+                return False
+
+            logger.debug(
+                "Targeted DERP refresh for program %s (from %s)",
+                program_href,
                 subscribed_resource,
             )
-            return False
-
-        logger.debug(
-            "Targeted DERP refresh for program %s (from %s)",
-            program_href,
-            subscribed_resource,
-        )
-        found = await refresh_der_controls_for_program(
-            self._http, self._state, program_href, strict=strict
-        )
-        if found:
-            await self._event_processor.process_controls(program_href)
-        return found
+            found = await refresh_der_controls_for_program(
+                self._http, self._state, program_href, strict=strict
+            )
+            if found:
+                await self._event_processor.process_controls(program_href)
+            return found
 
     async def _do_poll_time(self) -> None:
         """Refresh every Time observation the timebase serves, global and per-FSA.
@@ -2466,6 +2505,62 @@ class CsipClient:
         logger.info("Resource deleted: %s, triggering rediscovery", subscribed_resource)
         await self._rediscover_for_notification(raise_failures)
 
+    def _schedule_rediscovery_retry(self) -> None:
+        """Retry a failed rediscovery after a delay that doubles on each failure.
+
+        Runs in its own task: a rediscovery cancels the poll tasks, which may
+        include the task whose poll started the failed pass. A retry that is
+        already waiting is kept.
+        """
+        if self._shutdown_event.is_set():
+            return
+        task = self._rediscovery_retry_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            return
+        delay = self._rediscovery_retry_delay
+        self._rediscovery_retry_delay = min(delay * 2, _REDISCOVERY_RETRY_MAX_S)
+        self._rediscovery_retry_task = asyncio.create_task(
+            self._retry_rediscovery(delay), name="rediscovery-retry"
+        )
+
+    async def _retry_rediscovery(self, delay: float) -> None:
+        """Wait ``delay`` seconds, then run the rediscovery again.
+
+        The task stays tracked until it finishes, so shutdown cancels a retry
+        whose rediscovery or rediscovery callback is still running.
+        """
+        try:
+            await asyncio.sleep(delay)
+            logger.info("Retrying rediscovery after a failed pass")
+            await self.trigger_rediscovery()
+        finally:
+            if self._rediscovery_retry_task is asyncio.current_task():
+                self._rediscovery_retry_task = None
+
+    def _stop_rediscovery_retry(self) -> None:
+        """Cancel a waiting retry and reset its delay after a rediscovery completes.
+
+        A retry that is the running task is left tracked: it clears itself when
+        it finishes.
+        """
+        self._rediscovery_retry_delay = _REDISCOVERY_RETRY_INITIAL_S
+        task = self._rediscovery_retry_task
+        if task is None or task is asyncio.current_task():
+            return
+        self._rediscovery_retry_task = None
+        if not task.done():
+            task.cancel()
+
+    async def _cancel_rediscovery_retry(self) -> None:
+        """Cancel a waiting rediscovery retry and wait for it to stop."""
+        task = self._rediscovery_retry_task
+        self._rediscovery_retry_task = None
+        if task is None or task.done() or task is asyncio.current_task():
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
     async def trigger_rediscovery(self) -> bool:
         """Re-run discovery and restart polling. Safe to call concurrently.
 
@@ -2510,155 +2605,168 @@ class CsipClient:
                     with contextlib.suppress(asyncio.CancelledError):
                         await self._renewal_task
                     self._renewal_task = None
-                # Remember active programs before clearing state
-                previous_programs = set(self._state.der_programs.keys())
-                # Taken only from state a pass rebuilt: after a failed pass the
-                # state is incomplete, and the earlier scope still applies.
-                if self._device_filter is not None and self._rediscovery_error is None:
-                    self._scope_before_rediscovery = self._scoped_resource_hrefs()
-                # Signal that state is being rebuilt — event timers that fire
-                # during this window will wait until discover() repopulates it.
-                self._state_ready.clear()
-                # A rediscovery is commonly triggered by a *reconnect* (upstream
-                # restart detection). If the server flaps -- recovers just long
-                # enough to trigger this, then drops again -- a GET here (discover
-                # or a refresh) raises. The scheduler was already rebuilt empty
-                # above, so we MUST still re-arm it in that case: otherwise no
-                # poll and no connectivity heartbeat fire, and server_alive is
-                # stuck false forever while telemetry keeps last_contact fresh but
-                # never chain-validates. _start_polls() therefore runs on both the
-                # success and failure paths.
-                try:
+                # Hold the program lock while the state is cleared and rebuilt,
+                # so no DERProgram refresh runs on a partly rebuilt state. It
+                # also waits for a refresh already running to finish first.
+                async with self._program_state_lock:
+                    # Remember active programs before clearing state. Taken only
+                    # from state a pass rebuilt: after a failed pass the state is
+                    # partial, so the set from before the failure still applies,
+                    # or a program removed meanwhile would keep its events.
+                    if self._rediscovery_error is None:
+                        self._programs_before_rediscovery = set(self._state.der_programs)
+                    previous_programs = self._programs_before_rediscovery | set(
+                        self._state.der_programs
+                    )
+                    # Taken only from state a pass rebuilt: after a failed pass the
+                    # state is incomplete, and the earlier scope still applies.
+                    if self._device_filter is not None and self._rediscovery_error is None:
+                        self._scope_before_rediscovery = self._scoped_resource_hrefs()
+                    # Signal that state is being rebuilt — event timers that fire
+                    # during this window will wait until discover() repopulates it.
+                    self._state_ready.clear()
+                    # A rediscovery is commonly triggered by a *reconnect* (upstream
+                    # restart detection). If the server flaps -- recovers just long
+                    # enough to trigger this, then drops again -- a GET here (discover
+                    # or a refresh) raises. The scheduler was already rebuilt empty
+                    # above, so we MUST still re-arm it in that case: otherwise no
+                    # poll and no connectivity heartbeat fire, and server_alive is
+                    # stuck false forever while telemetry keeps last_contact fresh but
+                    # never chain-validates. _start_polls() therefore runs on both the
+                    # success and failure paths.
                     try:
-                        # Clear discovered state but preserve subscriptions for reconciliation.
-                        # Registration PIN verification is a one-shot startup check
-                        # (done in connect()), so it's intentionally not repeated on
-                        # rediscovery -- no registration_pins passed here.
-                        # discover() reads the tariff tree with no previous state, so
-                        # a read that fails there would drop the schedule and the
-                        # boundary timer would relay a false end. Re-read the tree
-                        # from the previous one, which keeps what a failed read
-                        # misses. This runs before subscriptions are reconciled, so
-                        # they use the current interval-list links.
-                        previous_tariffs = dict(self._state.tariff_profiles)
-                        self._state.clear()
-                        await discover(
-                            self._http,
-                            self._state,
-                            dcap_path=self._dcap_path,
-                            device_filter=self._device_filter,
+                        try:
+                            # Clear discovered state but preserve subscriptions for reconciliation.
+                            # Registration PIN verification is a one-shot startup check
+                            # (done in connect()), so it's intentionally not repeated on
+                            # rediscovery -- no registration_pins passed here.
+                            # discover() reads the tariff tree with no previous state, so
+                            # a read that fails there would drop the schedule and the
+                            # boundary timer would relay a false end. Re-read the tree
+                            # from the previous one, which keeps what a failed read
+                            # misses. This runs before subscriptions are reconciled, so
+                            # they use the current interval-list links.
+                            previous_tariffs = dict(self._state.tariff_profiles)
+                            self._state.clear()
+                            await discover(
+                                self._http,
+                                self._state,
+                                dcap_path=self._dcap_path,
+                                device_filter=self._device_filter,
+                            )
+                            if previous_tariffs:
+                                self._state.tariff_profiles = previous_tariffs
+                                previous_tariffs = {}
+                                async with self._tariff_lock:
+                                    await refresh_tariffs(self._http, self._state)
+                        finally:
+                            if previous_tariffs:
+                                # discover() raised: keep the previous tree.
+                                self._state.tariff_profiles = previous_tariffs
+                            # Always unblock timer callbacks — if discover() failed they will
+                            # see empty state (harmless no-ops) rather than hanging forever.
+                            self._state_ready.set()
+                        if self._subscription_manager:
+                            desired = self._compute_desired_subscriptions()
+                            agg_sub_href = self._find_agg_sub_href()
+                            if agg_sub_href and desired:
+                                # renew_kept=False: rediscovery must not re-POST kept
+                                # subscriptions. Re-POSTing makes some servers echo a
+                                # current-state notification, which we classify as a
+                                # structural change and rediscover again -- an infinite
+                                # loop. The periodic renewal task owns subscription
+                                # lifetime; rediscovery only reconciles membership.
+                                # A process acting for some of the EndDevices sees only
+                                # the resources it needs, so a subscription it does not
+                                # want may be another process's. Only the process with
+                                # own-EndDevice work, acting for every EndDevice,
+                                # cancels what it does not want.
+                                result = await self._subscription_manager.reconcile(
+                                    agg_sub_href,
+                                    desired,
+                                    renew_kept=False,
+                                    cancel_unwanted=self._maintains_whole_set(),
+                                )
+                                logger.info(
+                                    "Subscription reconciliation: kept=%d cancelled=%d"
+                                    " created=%d renewed=%d",
+                                    result.kept,
+                                    result.cancelled,
+                                    result.created,
+                                    result.renewed,
+                                )
+                                # renew_kept=False keeps subs without verifying them, so a
+                                # subscription whose server-side URI has drifted would still
+                                # be reported under its stale local URI. Adopt the server's
+                                # current URIs so post-rediscovery state matches the server
+                                # (a stale URI otherwise 404s on a later cancel/renew).
+                                # reestablish_missing=False: adopt-only, no re-POST -- a
+                                # re-POST here risks the rediscovery<->echo loop.
+                                # Only records for resources this process wants are
+                                # dropped: it cannot subscribe to the others again.
+                                await self._subscription_manager.reconcile_with_server(
+                                    agg_sub_href,
+                                    reestablish_missing=False,
+                                    resources={resource for resource, _ in desired},
+                                )
+                            elif self._maintains_whole_set():
+                                # No subscription list or no desired subs; cancel remaining
+                                await self._subscription_manager.cancel_all()
+                            self._update_poll_suppression()
+                            self._start_renewal_task()
+                        # Re-fetch FSA and program hierarchy to catch resources added between
+                        # discover() and subscription creation (same race as DERControl refresh).
+                        await refresh_function_set_assignments(self._http, self._state)
+                        withdrawn_pairs: list[tuple[str, str]] = []
+                        pruned_programs = (
+                            await refresh_der_programs(
+                                self._http, self._state, withdrawn=withdrawn_pairs
+                            )
+                            or []
                         )
-                        if previous_tariffs:
-                            self._state.tariff_profiles = previous_tariffs
-                            previous_tariffs = {}
-                            async with self._tariff_lock:
-                                await refresh_tariffs(self._http, self._state)
-                    finally:
-                        if previous_tariffs:
-                            # discover() raised: keep the previous tree.
-                            self._state.tariff_profiles = previous_tariffs
-                        # Always unblock timer callbacks — if discover() failed they will
-                        # see empty state (harmless no-ops) rather than hanging forever.
-                        self._state_ready.set()
-                    if self._subscription_manager:
-                        desired = self._compute_desired_subscriptions()
-                        agg_sub_href = self._find_agg_sub_href()
-                        if agg_sub_href and desired:
-                            # renew_kept=False: rediscovery must not re-POST kept
-                            # subscriptions. Re-POSTing makes some servers echo a
-                            # current-state notification, which we classify as a
-                            # structural change and rediscover again -- an infinite
-                            # loop. The periodic renewal task owns subscription
-                            # lifetime; rediscovery only reconciles membership.
-                            # A process acting for some of the EndDevices sees only
-                            # the resources it needs, so a subscription it does not
-                            # want may be another process's. Only the process with
-                            # own-EndDevice work, acting for every EndDevice,
-                            # cancels what it does not want.
-                            result = await self._subscription_manager.reconcile(
-                                agg_sub_href,
-                                desired,
-                                renew_kept=False,
-                                cancel_unwanted=self._maintains_whole_set(),
-                            )
-                            logger.info(
-                                "Subscription reconciliation: kept=%d cancelled=%d"
-                                " created=%d renewed=%d",
-                                result.kept,
-                                result.cancelled,
-                                result.created,
-                                result.renewed,
-                            )
-                            # renew_kept=False keeps subs without verifying them, so a
-                            # subscription whose server-side URI has drifted would still
-                            # be reported under its stale local URI. Adopt the server's
-                            # current URIs so post-rediscovery state matches the server
-                            # (a stale URI otherwise 404s on a later cancel/renew).
-                            # reestablish_missing=False: adopt-only, no re-POST -- a
-                            # re-POST here risks the rediscovery<->echo loop.
-                            # Only records for resources this process wants are
-                            # dropped: it cannot subscribe to the others again.
-                            await self._subscription_manager.reconcile_with_server(
-                                agg_sub_href,
-                                reestablish_missing=False,
-                                resources={resource for resource, _ in desired},
-                            )
-                        elif self._maintains_whole_set():
-                            # No subscription list or no desired subs; cancel remaining
-                            await self._subscription_manager.cancel_all()
-                        self._update_poll_suppression()
-                        self._start_renewal_task()
-                    # Re-fetch FSA and program hierarchy to catch resources added between
-                    # discover() and subscription creation (same race as DERControl refresh).
-                    await refresh_function_set_assignments(self._http, self._state)
-                    withdrawn_pairs: list[tuple[str, str]] = []
-                    pruned_programs = (
-                        await refresh_der_programs(
-                            self._http, self._state, withdrawn=withdrawn_pairs
-                        )
-                        or []
-                    )
-                    if self._subscription_manager:
-                        await self._auto_subscribe()
-                        self._update_poll_suppression()
-                    # Cancel events from programs that no longer exist after rediscovery
-                    current_programs = set(self._state.der_programs.keys())
-                    all_removed = (previous_programs - current_programs) | set(pruned_programs)
-                    for removed in all_removed:
-                        self._event_processor.cancel_program(removed)
-                        await self._event_processor.release_cancelled_program(removed)
-                    await self._event_processor.release_withdrawn_devices(withdrawn_pairs)
-                    # Re-fetch DER controls before processing: data from discover() may be
-                    # stale if controls were written during subscription reconciliation.
-                    await refresh_der_controls(self._http, self._state)
-                    # Process controls discovered during rediscovery immediately
-                    for href in list(self._state.der_programs):
-                        await self._event_processor.process_controls(href)
-                    self._start_polls()
-                    self._rediscovery_error = None
-                    self._last_completed_pass = this_pass
-                    logger.info("Rediscovery complete")
-                except Exception as exc:
-                    # Re-arm the scheduler so the connectivity heartbeat (and polls)
-                    # keep running: the heartbeat's validating GET recovers
-                    # server_alive, and a later successful poll re-triggers
-                    # rediscovery to rebuild state. Return rather than re-raise --
-                    # the caller is often a poll loop or the reconnect path, and the
-                    # empty-scheduler condition is now healed.
-                    from py20305.diagnostics import report
+                        if self._subscription_manager:
+                            await self._auto_subscribe()
+                            self._update_poll_suppression()
+                        # Cancel events from programs that no longer exist after rediscovery
+                        current_programs = set(self._state.der_programs.keys())
+                        all_removed = (previous_programs - current_programs) | set(pruned_programs)
+                        for removed in all_removed:
+                            self._event_processor.cancel_program(removed)
+                            await self._event_processor.release_cancelled_program(removed)
+                        await self._event_processor.release_withdrawn_devices(withdrawn_pairs)
+                        # Re-fetch DER controls before processing: data from discover() may be
+                        # stale if controls were written during subscription reconciliation.
+                        await refresh_der_controls(self._http, self._state)
+                        # Process controls discovered during rediscovery immediately
+                        for href in list(self._state.der_programs):
+                            await self._event_processor.process_controls(href)
+                        self._start_polls()
+                        self._rediscovery_error = None
+                        self._stop_rediscovery_retry()
+                        self._last_completed_pass = this_pass
+                        logger.info("Rediscovery complete")
+                    except Exception as exc:
+                        # Re-arm the scheduler so the connectivity heartbeat (and polls)
+                        # keep running: the heartbeat's validating GET recovers
+                        # server_alive, and a later successful poll re-triggers
+                        # rediscovery to rebuild state. Return rather than re-raise --
+                        # the caller is often a poll loop or the reconnect path, and the
+                        # empty-scheduler condition is now healed.
+                        from py20305.diagnostics import report
 
-                    report(
-                        "warnings",
-                        f"Rediscovery failed ({exc}); re-armed polls so the "
-                        "connectivity heartbeat can recover server_alive",
-                        source="client",
-                        dedup_key="rediscovery:failed",
-                        details={"error": str(exc)},
-                        exc_info=True,
-                    )
-                    self._rediscovery_error = exc
-                    self._start_polls()
-                    return False
+                        report(
+                            "warnings",
+                            f"Rediscovery failed ({exc}); re-armed polls so the "
+                            "connectivity heartbeat can recover server_alive",
+                            source="client",
+                            dedup_key="rediscovery:failed",
+                            details={"error": str(exc)},
+                            exc_info=True,
+                        )
+                        self._rediscovery_error = exc
+                        self._start_polls()
+                        self._schedule_rediscovery_retry()
+                        return False
                 if not self._rediscovery_pending:
                     break
                 if passes >= _MAX_REDISCOVERY_PASSES:
@@ -2786,6 +2894,7 @@ class CsipClient:
         await self._stop_comm_loss_simulation_expiry()
         await self._cancel_notification_followups()
         await self._cancel_tariff_timer()
+        await self._cancel_rediscovery_retry()
         if self._renewal_task and not self._renewal_task.done():
             self._renewal_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

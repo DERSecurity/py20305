@@ -1,9 +1,8 @@
 # Changelog
 
 Notable changes to this project, newest first. Versions follow
-[semantic versioning](https://semver.org/spec/v2.0.0.html): while the major
-version is `0`, a minor bump may carry a breaking change and the release note
-below says so explicitly.
+[semantic versioning](https://semver.org/spec/v2.0.0.html): a breaking change
+bumps the major version, and the release note below says so explicitly.
 
 ## [Unreleased]
 
