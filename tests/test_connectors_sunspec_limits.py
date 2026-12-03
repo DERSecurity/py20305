@@ -484,6 +484,33 @@ async def test_a_refused_last_charge_clear_keeps_the_captured_charge_setting() -
     assert m702.WChaRteMax.value == 2000  # 50% of the device's own 4000 W
 
 
+async def test_the_same_percent_absorb_limit_writes_the_same_value_after_a_clear() -> None:
+    # The clear writes the rating; the next percent is still of the device's
+    # own 2000 W, not of the 5000 W the clear wrote.
+    m702 = _model_702(WChaRteMax=2000)
+    core = _core({702: m702})
+    await _apply(core, "opModMaxLimPctWAbsorb", True, 5000)
+    assert m702.WChaRteMax.value == 1000
+    await _apply(core, "opModMaxLimPctWAbsorb", False)
+    assert m702.WChaRteMax.value == 5000
+
+    await _apply(core, "opModMaxLimPctWAbsorb", True, 5000)
+
+    assert m702.WChaRteMax.value == 1000
+
+
+async def test_percent_absorb_base_follows_a_setting_changed_while_no_limit_is_in_force() -> None:
+    m702 = _model_702(WChaRteMax=2000)
+    core = _core({702: m702})
+    await _apply(core, "opModMaxLimPctWAbsorb", True, 5000)
+    await _apply(core, "opModMaxLimPctWAbsorb", False)
+    m702.WChaRteMax.value = 3000  # the installation sets a new value
+
+    await _apply(core, "opModMaxLimPctWAbsorb", True, 5000)
+
+    assert m702.WChaRteMax.value == 1500
+
+
 async def test_percent_absorb_limit_is_not_supported_without_a_charge_rate_rating() -> None:
     m702 = _model_702(WChaRteMaxRtg=0)
     core = _core({702: m702})

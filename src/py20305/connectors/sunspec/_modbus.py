@@ -695,9 +695,12 @@ class SunSpecModbusConnector:
         # were applied. Withdrawing one writes the latest remaining one again
         # rather than lowering the enable under it.
         self._setpoint_owners: dict[str, dict[str, Callable[[], None]]] = {"w": {}, "var": {}}
-        # The device's own WChaRteMax before the first charge-direction limit,
-        # held while any is in force; the base of opModMaxLimPctWAbsorb.
+        # The device's own WChaRteMax before the first charge-direction limit;
+        # the base of opModMaxLimPctWAbsorb. Kept after the last limit clears,
+        # since the register then holds the rating written on the clear
+        # (_charge_cleared_to), not the installation's setting.
         self._charge_baseline: float | None = None
+        self._charge_cleared_to: float | None = None
         # The device's own WMax, captured on the first mirror write of an inject
         # event and written back when the control clears. None means nothing is
         # mirrored, so there is nothing to restore.
@@ -1878,6 +1881,7 @@ class SunSpecModbusConnector:
         """
         previous = self._charge_limits[slot]
         previous_baseline = self._charge_baseline
+        previous_cleared_to = self._charge_cleared_to
         none_before = all(w is None for w in self._charge_limits.values())
         self._charge_limits[slot] = watts
         active = [w for w in self._charge_limits.values() if w is not None]
@@ -1886,8 +1890,8 @@ class SunSpecModbusConnector:
                 model_702 = self._get_model(702)
             if not _rate_setting_is_supported(model_702, "abs", model_702.WChaRteMax):
                 return
-            if none_before and active and self._charge_baseline is None:
-                self._charge_baseline = _finite(model_702.WChaRteMax.cvalue)
+            if none_before and active:
+                self._charge_baseline = self._own_charge_rate(model_702, idle=True)
             rating = model_702.WChaRteMaxRtg.cvalue
             target = min(min(active), rating) if active else rating
             # Unreachable while the rating is a uint16 at W_SF, as the support
@@ -1900,9 +1904,27 @@ class SunSpecModbusConnector:
             # captured setting stay as they were too.
             self._charge_limits[slot] = previous
             self._charge_baseline = previous_baseline
+            self._charge_cleared_to = previous_cleared_to
             raise
         if not active:
-            self._charge_baseline = None
+            self._charge_cleared_to = target
+
+    def _own_charge_rate(self, model_702: Any, *, idle: bool) -> float | None:
+        """Return the device's own WChaRteMax, the base of opModMaxLimPctWAbsorb.
+
+        The value captured before the first charge limit, kept after the last
+        one clears: the register then holds the rating written on the clear,
+        and a percent of that would differ from the same percent before. While
+        no limit is in force (``idle``), a register that no longer holds that
+        rating was set by someone else, so its current value is the device's
+        own. With nothing captured, the current value is.
+        """
+        current = _finite(model_702.WChaRteMax.cvalue)
+        if self._charge_baseline is None:
+            return current
+        if idle and current != self._charge_cleared_to:
+            return current
+        return self._charge_baseline
 
     def _update_p_lim_w_sync(self, params: dict[str, Any], slot: str) -> None:
         """Apply opModMaxLimWInject (``"inj"``) / opModMaxLimWAbsorb (``"abs"``).
@@ -2668,9 +2690,8 @@ class SunSpecModbusConnector:
                 "is unimplemented or its WChaRteMaxRtg rating is zero",
             )
         rating = model_702.WChaRteMaxRtg.cvalue
-        own = self._charge_baseline
-        if own is None:
-            own = _finite(model_702.WChaRteMax.cvalue)
+        idle = all(w is None for w in self._charge_limits.values())
+        own = self._own_charge_rate(model_702, idle=idle)
         base = min(own, rating) if own is not None else rating
         self._set_charge_limit("abs_pct", pct / 100 * base, model_702)
 
