@@ -7,7 +7,6 @@ resources change. Runs in the same asyncio event loop as the client.
 from __future__ import annotations
 
 import asyncio
-import logging
 import ssl
 import time
 import uuid
@@ -17,10 +16,10 @@ from typing import TYPE_CHECKING, Literal
 from aiohttp import web
 from lxml import etree
 
+from py20305._log import get_logger, one_line
 from py20305.client.connector import SocketPair, socket_pair_of
 from py20305.client.exchange import bounded, endpoint, root_element, validate
 from py20305.client.tls import build_cipher_string
-from py20305.diagnostics import one_line
 from py20305.models.sep.sep import Notification
 from py20305.observers import (
     NO_OBSERVERS,
@@ -43,7 +42,7 @@ if TYPE_CHECKING:
     from py20305.client.tls import TlsConfig
     from py20305.client.traffic_recorder import TrafficRecorder
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _SAFE_PARSER = etree.XMLParser(resolve_entities=False, no_network=True)
 
@@ -671,6 +670,8 @@ def validate_notification(notification: Notification, raw_xml: bytes) -> bool:
     # For list resources, the type ends with "List"
     # For non-list resources, it doesn't
     # We validate structural consistency but don't reject unknown types
+    # Both values come from the peer. The package logger's filter escapes them too,
+    # but static analysis does not follow a logging filter.
     logger.debug(
         "Notification Resource xsi:type=%s for %s", one_line(xsi_type), one_line(subscribed or "")
     )

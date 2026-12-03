@@ -8,13 +8,13 @@ asyncio.Event and check EventRecord.state before firing callbacks.
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from collections.abc import Awaitable, Callable
 
+from py20305._log import get_logger
 from py20305.events.state_machine import EventRecord, EventState
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Timer fires this many seconds before the target time.
 # The original threading implementation needed 10s/5s leads for thread

@@ -39,12 +39,13 @@ is wrong.
 
 from __future__ import annotations
 
-import logging
 import time
 from dataclasses import dataclass
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from py20305._log import get_logger
+
+logger = get_logger(__name__)
 
 #: Floor for the per-FSA staleness threshold, in seconds. Applies whichever
 #: cadence the server advertises, so a very fast Time poll cannot make the

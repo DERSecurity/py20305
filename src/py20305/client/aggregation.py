@@ -28,10 +28,10 @@ event's Responses for it.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from py20305._log import get_logger
 from py20305.client.errors import Sep2ConnectionError, Sep2PayloadError, Sep2ProtocolError
 from py20305.client.poll_rate import normalize_poll_rate
 from py20305.models.sep.sep import AggregatedDeviceList, AggregationPriority
@@ -39,7 +39,7 @@ from py20305.models.sep.sep import AggregatedDeviceList, AggregationPriority
 if TYPE_CHECKING:
     from py20305.client.http import Sep2Client
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: The failures that leave one aggregation resource unread without stopping
 #: discovery: a refused or unparsable response, and a timeout or lost connection.

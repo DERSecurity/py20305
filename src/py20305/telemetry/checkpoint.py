@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import contextlib
 import json
-import logging
 import os
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from py20305._log import get_logger
 from py20305.models.sep.sep import (
     AccumulationBehaviourType,
     CommodityType,
@@ -32,7 +32,7 @@ from py20305.models.sep.sep import (
 )
 from py20305.telemetry.mup import RegisteredReading
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: The checkpoint layout this module writes and reads.
 CHECKPOINT_VERSION = 1

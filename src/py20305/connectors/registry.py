@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import logging
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-logger = logging.getLogger(__name__)
+from py20305._log import get_logger
+
+logger = get_logger(__name__)
 
 # How long the proxy remembers a *permanent* construction failure before
 # letting the polling cycles try again. 5 minutes balances "operator

@@ -32,11 +32,11 @@ definitions.
 from __future__ import annotations
 
 import copy
-import logging
 import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from py20305._log import get_logger
 from py20305.connectors.control_errors import ModeNotSupportedError
 from py20305.connectors.reading import Reading, is_valid_reading
 
@@ -285,7 +285,7 @@ def status(raw: Mapping[str, Any]) -> dict[str, Any]:
 # Ratings and settings
 # ---------------------------------------------------------------------------
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _NAMEPLATE_NAMES: dict[str, str] = {
     "WMaxRtg": "rtgMaxW",

@@ -13,16 +13,16 @@ client's endpoints wherever it wants them alongside its own.
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
+from py20305._log import get_logger
 from py20305.api.service import ClientAPIService, unavailable_time_body
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def create_client_router(

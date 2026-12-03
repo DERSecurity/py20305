@@ -44,6 +44,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
+from py20305._log import get_logger
 from py20305.client.dnssd.wire import (
     TYPE_A,
     TYPE_AAAA,
@@ -67,7 +68,7 @@ from py20305.client.dnssd.wire import (
     validate_subtype,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: The IANA-registered service name for IEEE 2030.5 (§7.3), with the transport
 #: label the standard fixes alongside it.

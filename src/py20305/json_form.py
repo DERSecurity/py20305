@@ -20,13 +20,13 @@ filtering removes, so :func:`_merge_doe_controls` puts them back.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import asdict, is_dataclass
 from typing import Any
 
+from py20305._log import get_logger
 from py20305.models.csipaus.elements import doe_element_name, doe_value_multiplier
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Field names that are generateDS / XSD-binding codegen artifacts rather
 # than IEEE 2030.5 spec content.

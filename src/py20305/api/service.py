@@ -14,12 +14,12 @@ devices can extend it with its own endpoints without reimplementing these.
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from collections.abc import Coroutine
 from datetime import UTC, tzinfo
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from py20305._log import get_logger
 from py20305.api.serializers import (
     serialize_der_program,
     serialize_device_info,
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from py20305.telemetry.der_resource_manager import DerResourceManager
     from py20305.telemetry.manager import TelemetryManager
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 T = TypeVar("T")
 

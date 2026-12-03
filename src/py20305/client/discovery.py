@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import itertools
-import logging
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -12,6 +11,7 @@ from typing import Any
 
 from lxml import etree
 
+from py20305._log import get_logger
 from py20305.client.aggregation import aggregation_poll_rate, read_aggregation
 from py20305.client.errors import Sep2ListNotFoundError, Sep2PayloadError, Sep2ProtocolError
 from py20305.client.http import Sep2Client
@@ -48,7 +48,7 @@ from py20305.models.sep.sep import (
 from py20305.server_profile import EXTENSIONS
 from py20305.xml.serialization import NS_CSIPAUS
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # A CSIP-AUS namespace URI. Only these characters are accepted, because the
 # client writes the URI back into its own request bodies.
