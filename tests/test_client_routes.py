@@ -55,6 +55,49 @@ def _make_service() -> ClientAPIService:
     return ClientAPIService(client=client, telemetry=telemetry)
 
 
+class TestJsonBodies:
+    """A POST body sent as JSON reaches the service, whatever the media type's parameters."""
+
+    def test_logevents_reads_a_body_sent_with_a_charset(self) -> None:
+        service = _make_service()
+        service.trigger_log_event = AsyncMock(return_value={"status": "ok"})
+        client = TestClient(_make_test_app(service))
+
+        client.post(
+            "/api/v1/logevents",
+            content='{"alarm_status": 3, "details": "x"}',
+            headers={"Content-Type": "application/json; charset=utf-8"},
+        )
+
+        service.trigger_log_event.assert_awaited_once_with(alarm_status=3, details="x")
+
+    def test_certtype_reads_a_body_sent_with_a_charset(self) -> None:
+        service = _make_service()
+        service.set_cert_type = AsyncMock(return_value={"status": "ok"})
+        client = TestClient(_make_test_app(service))
+
+        client.post(
+            "/api/v1/certtype",
+            content='{"cert_path": "/c.pem", "key_path": "/k.pem"}',
+            headers={"Content-Type": "Application/JSON; charset=utf-8"},
+        )
+
+        service.set_cert_type.assert_awaited_once_with("/c.pem", "/k.pem")
+
+    def test_certtype_without_both_paths_is_an_error(self) -> None:
+        service = _make_service()
+        service.set_cert_type = AsyncMock()
+        client = TestClient(_make_test_app(service))
+
+        r = client.post("/api/v1/certtype", json={"cert_path": "/c.pem"})
+
+        assert r.json() == {
+            "status": "error",
+            "detail": "cert_path and key_path are required",
+        }
+        service.set_cert_type.assert_not_awaited()
+
+
 @pytest.fixture
 def connected_client() -> TestClient:
     """Client router with a connected service."""
