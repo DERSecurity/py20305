@@ -1,9 +1,12 @@
 #!/bin/bash -eu
 # Compile each Atheris target in fuzz/ into $OUT, with its seed corpus.
 
-# Reinstall without dependencies so the build uses the source tree in $SRC,
-# which a local reproduction mounts over the copy made in the Dockerfile.
-pip3 install --no-deps .
+# Build and install the package from the source tree in $SRC, which a local
+# reproduction mounts over the copy made in the Dockerfile. The Dockerfile
+# installed the dependencies and the build tools from uv.lock with their hashes.
+# No isolation, so the build uses that setuptools and downloads nothing.
+python3 -m build --wheel --no-isolation --outdir /tmp/py20305-wheel
+pip3 install --no-deps --force-reinstall /tmp/py20305-wheel/py20305-*.whl
 
 python3 fuzz/make_seeds.py "$OUT"
 

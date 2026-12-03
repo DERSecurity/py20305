@@ -115,8 +115,10 @@ compiles every target without running it, so a broken build fails the pull
 request instead of `main`.
 
 The build image in `.clusterfuzzlite/Dockerfile` is pinned by digest, so every
-build uses the same base image. Dependabot opens a pull request when the
-image's `latest` tag moves.
+build uses the same base image. It installs the package's dependencies and
+build tools from `uv.lock`, checked against the hashes recorded there, and
+builds the package without downloading anything else. Dependabot opens a pull
+request when the image's `latest` tag moves or a locked version changes.
 
 ### Running a target locally
 
