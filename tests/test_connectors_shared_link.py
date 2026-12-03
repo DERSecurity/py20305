@@ -25,6 +25,17 @@ from py20305.connectors.shared_link import (
 pytestmark = pytest.mark.timeout(20)
 
 
+def _join(thread: threading.Thread) -> None:
+    """Wait for a worker, and fail the test if it never finishes.
+
+    A broken hand-off parks a waiter for good. The workers are daemon threads
+    and every join is bounded, so that defect fails its test here instead of
+    holding the interpreter open after the run.
+    """
+    thread.join(timeout=10)
+    assert not thread.is_alive(), "a worker is still waiting on the link"
+
+
 def _wait_until(condition, seconds: float = 5.0) -> None:
     """Poll ``condition`` until it holds, failing the test after ``seconds``."""
     deadline = time.monotonic() + seconds
@@ -49,11 +60,11 @@ class TestExclusion:
                     time.sleep(0)  # let another thread run mid-exchange
                     inside -= 1
 
-        threads = [threading.Thread(target=exchange) for _ in range(8)]
+        threads = [threading.Thread(daemon=True, target=exchange) for _ in range(8)]
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join()
+            _join(thread)
 
         assert overlaps == 0
         assert not link.locked()
@@ -72,13 +83,13 @@ class TestExclusion:
                 failures.append(exc)
 
         threads = [
-            threading.Thread(target=exchange, args=(SharedLink(key),))
+            threading.Thread(daemon=True, target=exchange, args=(SharedLink(key),))
             for key in ("port-a", "port-b")
         ]
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join()
+            _join(thread)
 
         assert failures == []
 
@@ -95,14 +106,14 @@ class TestFairness:
 
         threads = []
         for number in range(6):
-            thread = threading.Thread(target=exchange, args=(number,))
+            thread = threading.Thread(daemon=True, target=exchange, args=(number,))
             thread.start()
             threads.append(thread)
             _wait_until(lambda queued=number + 1: link.waiting() == queued)
 
         link.release()
         for thread in threads:
-            thread.join()
+            _join(thread)
 
         assert order == [0, 1, 2, 3, 4, 5]
 
@@ -117,7 +128,7 @@ class TestFairness:
             with link:
                 waiter_had_its_turn.set()
 
-        thread = threading.Thread(target=waiter)
+        thread = threading.Thread(daemon=True, target=waiter)
         thread.start()
         _wait_until(lambda: link.waiting() == 1)
 
@@ -127,7 +138,7 @@ class TestFairness:
             assert waiter_had_its_turn.is_set()
         finally:
             link.release()
-        thread.join()
+        _join(thread)
 
 
 class TestRelease:
@@ -136,9 +147,11 @@ class TestRelease:
         link.acquire()
         outcome: list[bool] = []
 
-        thread = threading.Thread(target=lambda: outcome.append(link.acquire(timeout=0.05)))
+        thread = threading.Thread(
+            daemon=True, target=lambda: outcome.append(link.acquire(timeout=0.05))
+        )
         thread.start()
-        thread.join()
+        _join(thread)
 
         assert outcome == [False]
         assert link.waiting() == 0
@@ -183,11 +196,11 @@ class TestRegistry:
             start.wait()
             found.append(shared_link(key))
 
-        threads = [threading.Thread(target=look_up) for _ in range(8)]
+        threads = [threading.Thread(daemon=True, target=look_up) for _ in range(8)]
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join()
+            _join(thread)
 
         assert len(found) == 8
         assert all(link is found[0] for link in found)
