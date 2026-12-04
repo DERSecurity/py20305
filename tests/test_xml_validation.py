@@ -161,6 +161,40 @@ def test_whitespace_after_an_extension_is_valid() -> None:
     assert validate_xml(_capability(MODES, RATING, _doe() + "\n  ", TYPE)) == []
 
 
+# Each body puts a name libxml2 cannot resolve to a namespace before a relative
+# namespace URI. libxml2 logs the first as a namespace error and the second as a
+# warning, and lxml returns the tree because the last message is only a warning.
+UNRESOLVED_NAMES = {
+    # The fuzz_schema_validation crash input, minimized.
+    "empty prefix and local name": b'<DeviceCapability s=""><:/><y xmlns="1"/></DeviceCapability>',
+    "undeclared element prefix": (
+        f'<DeviceCapability xmlns="{SEP}"><a:b/><c xmlns="1"/></DeviceCapability>'.encode()
+    ),
+    "undeclared attribute prefix": (
+        f'<DeviceCapability xmlns="{SEP}" a:href="/dcap"><c xmlns="1"/></DeviceCapability>'
+    ).encode(),
+}
+
+
+@pytest.mark.parametrize("body", UNRESOLVED_NAMES.values(), ids=UNRESOLVED_NAMES.keys())
+def test_a_name_with_an_unresolved_namespace_prefix_is_a_parse_error(body: bytes) -> None:
+    errors = validate_xml(body)
+
+    assert len(errors) == 1
+    assert errors[0].startswith("XML parse error: ")
+    assert "undeclared namespace prefix" in errors[0]
+
+
+def test_a_relative_namespace_uri_alone_is_not_a_parse_error() -> None:
+    """libxml2 only warns about a relative namespace URI; the element is checked as usual."""
+    body = f'<DeviceCapability xmlns="{SEP}"><c xmlns="1"/></DeviceCapability>'.encode()
+
+    errors = validate_xml(body)
+
+    assert errors
+    assert not any("parse error" in error for error in errors)
+
+
 def test_an_explicit_schema_path_validates_against_that_schema_alone() -> None:
     """The single-schema mode is kept: the 2023 schema alone rejects the extension."""
     ok, error = validate_xml_result(

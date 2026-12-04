@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from lxml import etree
 from pydantic import ValidationError
 
 from py20305.client.http import Sep2Client
@@ -672,6 +673,15 @@ class TestProfileQuestions:
 
         assert borrowed_items(plain) == [new_item("DERSettings", "modesEnabled2")]
         assert borrowed_items(via_entity) == []
+
+    def test_borrowed_in_raises_xml_syntax_error_for_an_unresolved_namespace_prefix(
+        self,
+    ) -> None:
+        """The minimized fuzz_schema_validation crash input: ``<:/>`` before ``xmlns="1"``."""
+        body = b'<DeviceCapability s=""><:/><y xmlns="1"/></DeviceCapability>'
+
+        with pytest.raises(etree.XMLSyntaxError, match="undeclared namespace prefix"):
+            P2018.borrowed_in(body)
 
 
 def test_the_schema_files_are_the_bundled_ones() -> None:

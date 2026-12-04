@@ -8,8 +8,8 @@ Three paths read a received body with lxml:
 - ``ServerProfile.resolve_from_device_capability`` reads ``schemaVer`` from a
   DeviceCapability to pick the server's edition. It raises nothing.
 - ``ServerProfile.borrowed_in`` lists the IEEE 2030.5-2023 items in a body from a
-  server on the 2018 edition. A body that is not well-formed XML raises
-  ``lxml.etree.XMLSyntaxError``.
+  server on the 2018 edition. A body that is not well-formed XML, or that has a
+  name with an undeclared namespace prefix, raises ``lxml.etree.XMLSyntaxError``.
 
 Any other exception, a hang or unbounded memory use is a defect.
 """
