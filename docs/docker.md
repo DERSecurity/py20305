@@ -130,6 +130,9 @@ line with `--group-add`, or set the ownership on the host — granting the
 container broad device privileges to avoid that trade is not worth it for a
 serial port.
 
+Several devices on one line share that one `--device`; see
+[Several devices on one serial port](connectors.md#several-devices-on-one-serial-port).
+
 ## What is not in the image
 
 Configuration and certificates, deliberately. Baking a certificate into an

@@ -1,7 +1,19 @@
 """Transport-neutral SunSpec Modbus connector for physical DER devices.
 
-All Modbus I/O is wrapped in asyncio.to_thread() to avoid blocking the
-event loop. Supports TCP, RTU (serial), and TCP/TLS transports via pysunspec2.
+All Modbus I/O runs on a worker thread to avoid blocking the event loop: the
+default executor for a TCP device, and a thread of its own for a serial device
+(see ``SunSpecModbusConnector._run_io``). Supports TCP, RTU (serial), and
+TCP/TLS transports via pysunspec2.
+
+Two locks order the I/O. Each connector has an asyncio lock, so one device's
+operations do not overlap. Devices on one serial port also share that port's
+:class:`~py20305.connectors.shared_link.SharedLink`, held around each request
+and response, around opening the port and around reopening it, so their frames
+do not interleave on the trunk. The link is held per exchange and not per
+operation: an operation is many exchanges and may sleep between them, and a
+device that does not answer would otherwise hold the port for every timeout of
+the operation while the other devices wait. A TCP device owns its socket and
+takes no link.
 
 This module depends on nothing else in this package; callers
 inject an optional ``report`` callback for operational diagnostics.
@@ -11,11 +23,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import functools
 import math
 import re
 import time
 from collections.abc import Callable
-from typing import Any, Literal, NoReturn
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Literal, NoReturn, TypeVar
 
 from py20305._log import get_logger
 from py20305.connectors.control_errors import ModeNotSupportedError
@@ -25,11 +40,14 @@ from py20305.connectors.errors import (
     ConnectorValueError,
     ConnectorWriteError,
 )
+from py20305.connectors.shared_link import SharedLink, serial_link
 from py20305.connectors.sunspec._meter import (
     METER_MODEL_IDS,
     PowerSignCalibrator,
     read_meter,
 )
+
+_T = TypeVar("_T")
 
 #: Method-return alias matching the connector contract (an optional dict).
 ConnectorPayload = dict[str, Any] | None
@@ -90,6 +108,45 @@ _STORAGE_RETRY_SECONDS = 600.0
 # the exception class.
 _PERMANENT_MODBUS_CODES: frozenset[int] = frozenset({1, 2, 3, 4})
 _MODBUS_EXCEPTION_RE = re.compile(r"Modbus exception:?\s*(\d+)")
+
+# pysunspec2's RTU client reports a failed open or write of the serial port
+# with these prefixes (``ModbusClientRTU.open`` and its request methods).
+_SERIAL_PORT_ERROR_RE = re.compile(r"Serial (init|write|close) error")
+# pysunspec2's ``modbus_rtu_client`` reports a device whose settings differ from
+# those the port was opened with.
+_SERIAL_SETTINGS_MISMATCH_RE = re.compile(r"Modbus client (baudrate|parity) mismatch")
+
+
+def _is_serial_port_error(exc: BaseException | None) -> bool:
+    """Return whether ``exc`` says the serial port failed, not the device on it.
+
+    pyserial raises ``SerialException``, an ``OSError``, when the port is gone;
+    pysunspec2 wraps a failed write in its own error. A response timeout or a
+    CRC error is a device or line fault and leaves the port usable.
+    """
+    if exc is None:
+        return False
+    return isinstance(exc, OSError) or bool(_SERIAL_PORT_ERROR_RE.search(str(exc)))
+
+
+def _port_is_usable(port: Any) -> bool:
+    """Return whether a serial handle is open and still answers a status query.
+
+    The exception an exchange raised does not settle this. On POSIX, a removed
+    USB adapter first fails pyserial's input flush with ``termios.error``, which
+    is not an ``OSError``, and pysunspec2's scan turns every error into text.
+    pyserial also leaves ``is_open`` True on the dead handle. Asking the handle
+    how many bytes are waiting (an ioctl on POSIX, ``ClearCommError`` on
+    Windows) fails once the device is gone, and succeeds after a response
+    timeout or a CRC error, which leave the port usable.
+    """
+    if port is None or not getattr(port, "is_open", True):
+        return False
+    try:
+        _ = port.in_waiting
+    except Exception:
+        return False
+    return True
 
 
 def _is_permanent_modbus_error(exc: BaseException) -> bool:
@@ -591,7 +648,7 @@ class SunSpecModbusConnector:
     """SunSpec Modbus connector for physical DER devices.
 
     Requires pysunspec2 to be installed. All Modbus operations are
-    synchronous and wrapped in asyncio.to_thread().
+    synchronous and run on a worker thread (see ``_run_io``).
 
     Transport-neutral: this class is the shared core behind both the
     in-process connector and an out-of-process one. It takes an
@@ -721,6 +778,15 @@ class SunSpecModbusConnector:
             int, tuple[Any, dict[str, list[tuple[float, float]] | None]]
         ] = {}
         self._lock_loop: asyncio.AbstractEventLoop | None = None
+        #: The serial port's link, shared with every device on the port. None
+        #: for the TCP transports, where each device has its own socket.
+        self._link: SharedLink | None = None
+        #: The serial handle this device's last exchange used. A reopen is
+        #: skipped when another device has already replaced that handle.
+        self._exchange_port: Any = None
+        #: The thread a serial device's operations run on. None for the TCP
+        #: transports, which use the default executor (see ``_run_io``).
+        self._executor: ThreadPoolExecutor | None = None
         #: Monotonic time before which monitoring skips model 713 (see
         #: _STORAGE_RETRY_SECONDS).
         self._storage_retry_at = 0.0
@@ -739,14 +805,26 @@ class SunSpecModbusConnector:
             )
             self._endpoint_id = f"{host}:{port}"
         elif transport == "rtu":
-            self._target = ss_client.SunSpecModbusClientDeviceRTU(
-                slave_id=unit_id,
-                name=serial_port,
+            self._link = serial_link(serial_port)
+            # Several devices share one serial port, so the unit ID is part of
+            # the device's address.
+            self._endpoint_id = f"rtu:{serial_port}#{unit_id}"
+            # The executor starts its thread on the first operation, so a
+            # device whose construction fails below never starts one.
+            self._executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix=f"sunspec-rtu-{unit_id}"
+            )
+            self._target = self._create_rtu_device(
+                ss_client,
+                unit_id=unit_id,
                 baudrate=baudrate,
                 parity=parity,
                 timeout=timeout,
             )
-            self._endpoint_id = f"rtu:{serial_port}"
+            # Every model read, point write and scan step reaches the port
+            # through these two methods.
+            self._target.read = self._hold_link(self._target.read)
+            self._target.write = self._hold_link(self._target.write)
         elif transport == "tcp+tls":
             self._target = ss_client.SunSpecModbusClientDeviceTCP(
                 slave_id=unit_id,
@@ -766,6 +844,66 @@ class SunSpecModbusConnector:
 
         self._calibrator = PowerSignCalibrator(power_sign, label=self._endpoint_id)
         self._scan_with_readiness_check(scan_retries, scan_retry_delay)
+
+    def _create_rtu_device(
+        self,
+        ss_client: Any,
+        *,
+        unit_id: int,
+        baudrate: int,
+        parity: str,
+        timeout: int,
+    ) -> Any:
+        """Create the pysunspec2 RTU device, holding the port's link.
+
+        pysunspec2 keeps one client per port name and opens the port when the
+        first device on it is created, so creation takes the link too. The
+        device is created under the link's port name, so every spelling of
+        the port reaches one client and one handle.
+
+        Raises:
+            ConnectorConnectionError: The port could not be opened, or, as a
+                permanent failure, this device's baudrate or parity differs
+                from the port's.
+        """
+        link = self._link
+        assert link is not None
+        try:
+            with link:
+                return ss_client.SunSpecModbusClientDeviceRTU(
+                    slave_id=unit_id,
+                    name=link.port_name or link.key,
+                    baudrate=baudrate,
+                    parity=parity,
+                    timeout=timeout,
+                )
+        except Exception as exc:
+            # The port's settings belong to the first device created on it, so
+            # a mismatch does not go away on a retry. Any other failure, such as
+            # a port that is not there yet, may.
+            raise ConnectorConnectionError(
+                f"Serial port for {self._endpoint_id} not usable: {exc}",
+                permanent=bool(_SERIAL_SETTINGS_MISMATCH_RE.search(str(exc))),
+            ) from exc
+
+    def _hold_link(self, exchange: Callable[..., Any]) -> Callable[..., Any]:
+        """Return ``exchange`` wrapped to hold the port's link for each call.
+
+        The wrapper also records the handle the call used, so that
+        ``_reopen_serial_port`` can tell whether another device has already
+        replaced it.
+        """
+        link = self._link
+        assert link is not None
+        client = self._target.client
+
+        @functools.wraps(exchange)
+        def held(*args: Any, **kwargs: Any) -> Any:
+            with link:
+                self._exchange_port = client.serial
+                return exchange(*args, **kwargs)
+
+        return held
 
     def _scan_with_readiness_check(self, retries: int, retry_delay: float) -> None:
         """Scan SunSpec device and verify critical registers are readable.
@@ -807,6 +945,12 @@ class SunSpecModbusConnector:
                         exc,
                     )
                     break
+                if self._link is not None:
+                    # A failed port stays failed in pysunspec2's client, which
+                    # may be older than this connector. The scan turns the
+                    # original error into text, so the reopen probes the handle.
+                    with contextlib.suppress(ConnectorConnectionError):
+                        self._reopen_serial_port(exc)
                 if attempt < retries:
                     logger.warning(
                         "SunSpec scan failed (attempt %d/%d): %s — retrying in %.0fs",
@@ -991,8 +1135,46 @@ class SunSpecModbusConnector:
     # Internal helpers (all synchronous, called via to_thread)
     # ------------------------------------------------------------------
 
-    def _reconnect(self) -> None:
-        """Reset the Modbus TCP connection to recover from broken pipes."""
+    def _reopen_serial_port(self, cause: BaseException | None) -> None:
+        """Reopen the serial port when it has failed, holding its link.
+
+        The port belongs to every device on it, so it is closed and opened only
+        when it has failed: the handle no longer answers a status query, or
+        ``cause`` reports a port error on the handle this device last used. A
+        device that timed out leaves the port as it is: closing it would cost
+        the other devices a reopen for a fault that is not the port's. When
+        several devices see one port failure, the first reopens the port and
+        the others find a new, usable handle and leave it.
+        """
+        link = self._link
+        client = getattr(self._target, "client", None)
+        if link is None or client is None:
+            return
+        with link:
+            port = getattr(client, "serial", None)
+            if _port_is_usable(port) and (
+                port is not self._exchange_port or not _is_serial_port_error(cause)
+            ):
+                return
+            with contextlib.suppress(Exception):
+                client.close()
+            try:
+                client.open()
+            except Exception as exc:
+                raise ConnectorConnectionError(
+                    f"Reopening serial port for {self._endpoint_id} failed: {exc}"
+                ) from exc
+            logger.info("Serial port for %s reopened", self._endpoint_id)
+
+    def _reconnect(self, cause: BaseException | None = None) -> None:
+        """Reset the connection to the device to recover from a transport failure.
+
+        A TCP device reconnects its socket. A serial device reopens its port if
+        the port failed (see ``_reopen_serial_port``).
+        """
+        if self._link is not None:
+            self._reopen_serial_port(cause)
+            return
         with contextlib.suppress(Exception):
             self._target.disconnect()
         try:
@@ -1054,7 +1236,7 @@ class SunSpecModbusConnector:
                         "error": str(exc),
                     },
                 )
-            self._reconnect()
+            self._reconnect(exc)
             try:
                 model.read()
             except Exception as retry_exc:
@@ -2906,11 +3088,30 @@ class SunSpecModbusConnector:
     def endpoint_id(self) -> str:
         """Address of the device this connector talks to.
 
-        ``host:port`` for TCP, ``rtu:<line>`` for serial. Exposed so telemetry
-        can name the device it read from or wrote to without reaching into
-        private state.
+        ``host:port`` for TCP, ``rtu:<line>#<unit_id>`` for serial, where
+        several devices share a line. Exposed so telemetry can name the device
+        it read from or wrote to without reaching into private state.
         """
         return self._endpoint_id
+
+    async def _run_io(self, func: Callable[..., _T], *args: Any) -> _T:
+        """Run a blocking device operation on a worker thread and return its result.
+
+        A serial device's operation waits for the port's link between its
+        exchanges, for as long as the other devices on the port take. Run in
+        the default executor, those waits would hold its threads, which
+        ``asyncio.to_thread`` callers and aiohttp's resolver also need, and a
+        busy trunk would delay them. Each serial device therefore runs on a
+        thread of its own; the per-device lock keeps it to one operation at a
+        time. A TCP device takes no link and uses the default executor.
+        """
+        if self._executor is None:
+            return await asyncio.to_thread(func, *args)
+        context = contextvars.copy_context()
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._executor, functools.partial(context.run, func, *args)
+        )
 
     def _get_lock(self) -> asyncio.Lock:
         """Return an asyncio.Lock bound to the *currently* running loop.
@@ -2927,116 +3128,116 @@ class SunSpecModbusConnector:
 
     async def fetch_monitoring(self) -> dict[str, Any]:
         async with self._get_lock():
-            return await asyncio.to_thread(self._fetch_monitoring_sync)
+            return await self._run_io(self._fetch_monitoring_sync)
 
     async def fetch_nameplate(self) -> dict[str, Any]:
         async with self._get_lock():
-            return await asyncio.to_thread(self._fetch_nameplate_sync)
+            return await self._run_io(self._fetch_nameplate_sync)
 
     async def fetch_status(self) -> dict[str, Any]:
         async with self._get_lock():
-            return await asyncio.to_thread(self._fetch_status_sync)
+            return await self._run_io(self._fetch_status_sync)
 
     async def fetch_configuration(self) -> dict[str, Any]:
         async with self._get_lock():
-            return await asyncio.to_thread(self._fetch_configuration_sync)
+            return await self._run_io(self._fetch_configuration_sync)
 
     async def update_qv(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_qv_sync, params)
+            await self._run_io(self._update_qv_sync, params)
         return None
 
     async def update_pv(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_pv_sync, params)
+            await self._run_io(self._update_pv_sync, params)
         return None
 
     async def update_qp(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_qp_sync, params)
+            await self._run_io(self._update_qp_sync, params)
         return None
 
     async def update_trip(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_trip_sync, params)
+            await self._run_io(self._update_trip_sync, params)
         return None
 
     async def update_p_lim(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_p_lim_sync, params)
+            await self._run_io(self._update_p_lim_sync, params)
         return None
 
     async def update_p_lim_inj(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_p_lim_w_sync, params, "inj")
+            await self._run_io(self._update_p_lim_w_sync, params, "inj")
         return None
 
     async def update_p_lim_abs(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_p_lim_w_sync, params, "abs")
+            await self._run_io(self._update_p_lim_w_sync, params, "abs")
         return None
 
     async def update_gen_lim(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_gen_lim_sync, params)
+            await self._run_io(self._update_gen_lim_sync, params)
         return None
 
     async def update_load_lim(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_load_lim_sync, params)
+            await self._run_io(self._update_load_lim_sync, params)
         return None
 
     async def update_pf(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_pf_sync, params)
+            await self._run_io(self._update_pf_sync, params)
         return None
 
     async def update_const_q(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_const_q_sync, params)
+            await self._run_io(self._update_const_q_sync, params)
         return None
 
     async def update_fixed_w(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_fixed_w_sync, params)
+            await self._run_io(self._update_fixed_w_sync, params)
         return None
 
     async def update_target_w(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_target_w_sync, params)
+            await self._run_io(self._update_target_w_sync, params)
         return None
 
     async def update_target_var(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_target_var_sync, params)
+            await self._run_io(self._update_target_var_sync, params)
         return None
 
     async def update_delta_w(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_delta_sync, params, "w")
+            await self._run_io(self._update_delta_sync, params, "w")
         return None
 
     async def update_delta_var(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_delta_sync, params, "var")
+            await self._run_io(self._update_delta_sync, params, "var")
         return None
 
     async def update_p_lim_pct_abs(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_p_lim_pct_abs_sync, params)
+            await self._run_io(self._update_p_lim_pct_abs_sync, params)
         return None
 
     async def update_setting_limit(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_setting_limit_sync, params)
+            await self._run_io(self._update_setting_limit_sync, params)
         return None
 
     async def update_const_pf(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_const_pf_sync, params)
+            await self._run_io(self._update_const_pf_sync, params)
         return None
 
     async def update_connect(self, params: dict[str, Any]) -> ConnectorPayload:
         async with self._get_lock():
-            await asyncio.to_thread(self._update_connect_sync, params)
+            await self._run_io(self._update_connect_sync, params)
         return None

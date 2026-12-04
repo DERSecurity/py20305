@@ -80,7 +80,7 @@ class SunSpecConnector(BaseConnector):
 
     @property
     def endpoint_id(self) -> str:
-        """Return ``host:port`` for TCP or ``rtu:<line>`` for serial."""
+        """Return ``host:port`` for TCP or ``rtu:<line>#<unit_id>`` for serial."""
         return self._core.endpoint_id
 
     async def fetch_monitoring(self) -> list[Reading]:
