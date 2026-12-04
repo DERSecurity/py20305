@@ -242,6 +242,30 @@ class TestHandleNotification:
         mock_redisc.assert_awaited_once()  # rediscovers to follow the move
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [2, 3, 4])
+    async def test_a_terminating_status_with_an_absolute_uri_ends_the_path_held_subscription(
+        self,
+        client: CsipClient,
+        sub_manager: SubscriptionManager,
+        mock_http: AsyncMock,
+        status: int,
+    ):
+        """The client holds the subscription under the path its Location
+        gave; the server names it with an absolute URI. Status 2, 3 and 4
+        end that subscription as status 1 does."""
+        await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+
+        notification = MagicMock(spec=Notification)
+        notification.status = status
+        notification.subscribed_resource = "/edev/1/fsa"
+        notification.subscription_uri = "https://example.com:8443/edev/1/sub/1"
+        notification.new_resource_uri = None
+
+        with patch.object(client, "trigger_rediscovery", new_callable=AsyncMock):
+            await client._handle_notification(notification)
+        assert sub_manager.active_subscriptions == []
+
+    @pytest.mark.asyncio
     async def test_status_1_suppresses_resubscribe(
         self, client: CsipClient, sub_manager: SubscriptionManager, mock_http: AsyncMock
     ):

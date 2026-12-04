@@ -269,7 +269,15 @@ being withdrawn, keeps the first event's starting reading.
 `WChaRteMax`. The connector takes the percent of the `WChaRteMax` the device had
 before the first charge limit in force, held to `WChaRteMaxRtg`, and records the
 result with `opModMaxLimWAbsorb` and CSIP-AUS `opModLoadLimW` on `WChaRteMax`,
-where the lowest applies.
+where the lowest applies. When the last charge limit clears, `WChaRteMax` goes
+back to that value, the installer's setting, as CSIP 4.4.2 returns a DER to the
+setting the interconnection specifies. A clear with no charge limit in force
+writes nothing, so an event end that clears a mode the event never set leaves
+the installer's setting alone. The value is held in memory: after a restart
+during an event, the clear leaves `WChaRteMax` as it is, because writing the
+rating could raise it above what the installation set. The exception is a
+`WChaRteMax` of 0 W, an ended 0 W limit that would leave a battery unable to
+charge, which the clear sets to `WChaRteMaxRtg`.
 
 The reactive and apparent power limits lower a model 702 setting while they are
 in force: `opModMaxLimVarInject` and `opModMaxLimPctVarInject` lower `VarMaxInj`,
@@ -295,8 +303,10 @@ alone. An `opModMaxLimW` percent keeps meaning a percent of the device's own
 maximum while the mirror is in force: the connector scales the percent it
 writes, so the cap is the lower of the two limits in watts whichever control
 arrives first. When `opModMaxLimWInject` clears, the discharge rate limit
-returns to its rating, the value for no limit, and `WMax` returns to the value
-the device had. The mirror is held in memory, so a restart during an event
+returns to the value the device had before the limit, and `WMax` returns to
+the value the device had. A clear with no inject limit in force writes nothing;
+after a restart during an event, the clear leaves the discharge rate limit as it
+is, unless it is 0 W, which the clear sets to `WDisChaRteMaxRtg`. The mirror is held in memory, so a restart during an event
 leaves `WMax` at the mirrored value until the device's own value is set again.
 
 The connector does not apply ramp times. A control's `rampTms` is accepted and

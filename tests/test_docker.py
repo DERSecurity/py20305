@@ -20,6 +20,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE = ROOT / "Dockerfile"
+FUZZ_DOCKERFILE = ROOT / ".clusterfuzzlite" / "Dockerfile"
+FUZZ_BUILD = ROOT / ".clusterfuzzlite" / "build.sh"
 DOCKERIGNORE = ROOT / ".dockerignore"
 COMPOSE = ROOT / "examples" / "docker-compose.yml"
 
@@ -112,12 +114,28 @@ class TestRuntimeCarriesOnlyTheArtifact:
 
 
 class TestImagesArePinned:
-    def test_every_base_image_is_pinned_by_digest(self, dockerfile: str):
+    @pytest.mark.parametrize("path", [DOCKERFILE, FUZZ_DOCKERFILE], ids=["image", "fuzz"])
+    def test_every_base_image_is_pinned_by_digest(self, path: Path):
         """A tag can be moved to different contents; a digest cannot."""
-        images = re.findall(r"^FROM\s+(\S+)", dockerfile, re.MULTILINE)
+        images = re.findall(r"^FROM\s+(\S+)", path.read_text(encoding="utf-8"), re.MULTILINE)
         assert images
         for image in images:
-            assert re.search(r":[^@]+@sha256:[0-9a-f]{64}$", image), image
+            assert re.search(r"@sha256:[0-9a-f]{64}$", image), image
+
+    def test_the_image_references_keep_their_tags(self, dockerfile: str):
+        """Dependabot proposes an update from the tag kept beside each digest."""
+        images = re.findall(r"^FROM\s+(\S+)", dockerfile, re.MULTILINE)
+        for image in images:
+            assert re.search(r":[^@/]+@sha256:", image), image
+
+    def test_the_fuzz_build_installs_its_dependencies_hash_checked(self):
+        """The fuzz image installs uv.lock's dependencies with their hashes, from
+        wheels only, and the package itself without resolving anything."""
+        dockerfile = FUZZ_DOCKERFILE.read_text(encoding="utf-8")
+        assert "uv export --locked" in dockerfile
+        assert "--require-hashes" in dockerfile
+        assert "--only-binary=:all:" in dockerfile
+        assert "--no-deps" in FUZZ_BUILD.read_text(encoding="utf-8")
 
     def test_the_dependencies_are_installed_hash_checked(self, dockerfile: str):
         """pip refuses any file whose hash differs from the one in uv.lock."""

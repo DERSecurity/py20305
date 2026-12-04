@@ -487,17 +487,17 @@ class CsipClient:
             raise RuntimeError("set_assignments needs a client built with assignments")
         hrefs = frozenset(assignment_hrefs)
         read: set[str] = set()
-        async with self._rediscovery_lock, self._program_state_lock, self._assignments_lock:
+        # The program state lock keeps these reads apart from a rediscovery's
+        # rebuild. The rediscovery lock is not taken: while it is held,
+        # acts_for_resource claims every href, which would claim resources of
+        # the assignments being dropped.
+        async with self._program_state_lock, self._assignments_lock:
             self._assignments = hrefs
             if self._state.dcap is not None:
                 _, read = await refresh_assignments(self._http, self._state, hrefs, reread=False)
                 if self._subscription_manager is not None:
                     await self._auto_subscribe()
                     self._update_poll_suppression()
-        if self._rediscovery_pending:
-            # A rediscovery asked for while this held the lock was coalesced
-            # into a pass that is not running. Run it now.
-            await self.trigger_rediscovery()
         await self._programs_read(read)
 
     async def _programs_read(self, assignment_hrefs: set[str]) -> None:
@@ -2263,6 +2263,19 @@ class CsipClient:
             return True
         return href in self._scope()
 
+    @staticmethod
+    def _held_uri(mgr: SubscriptionManager, notification: Notification) -> str:
+        """Return the URI the client holds the notification's subscription by.
+
+        A server may name the subscription by an absolute URI where the
+        client holds it by a path, or the reverse. Falls back to the
+        notification's URI when the client holds no matching subscription.
+        """
+        uri = notification.subscription_uri
+        if not uri:
+            return uri
+        return mgr.held_subscription(uri, notification.subscribed_resource) or uri
+
     def _provided_hrefs(self) -> set[str]:
         """Return the program resources the source provides, with the earlier set when it applies.
 
@@ -2479,7 +2492,7 @@ class CsipClient:
             # status=2). Record the new location for visibility, then rediscover
             # so we re-subscribe at the resource's new URI (discovery walks the
             # tree; new_resource_uri alone lacks the resource_type/context).
-            mgr.mark_cancelled(notification.subscription_uri)
+            mgr.mark_cancelled(self._held_uri(mgr, notification))
             self._update_poll_suppression()
             if notification.new_resource_uri:
                 mgr.record_notification(
@@ -2493,10 +2506,10 @@ class CsipClient:
                 )
             await self._rediscover_for_notification(raise_failures)
         elif notification.status == STATUS_DEFINITION_CHANGED:
-            mgr.mark_cancelled(notification.subscription_uri)
+            mgr.mark_cancelled(self._held_uri(mgr, notification))
             self._update_poll_suppression()
         elif notification.status == STATUS_RESOURCE_DELETED:
-            mgr.mark_cancelled(notification.subscription_uri)
+            mgr.mark_cancelled(self._held_uri(mgr, notification))
             self._update_poll_suppression()
             await self._handle_resource_deleted(
                 notification.subscribed_resource, raise_failures=raise_failures
@@ -3009,6 +3022,9 @@ class CsipClient:
                         for removed in all_removed:
                             self._event_processor.cancel_program(removed)
                             await self._event_processor.release_cancelled_program(removed)
+                            # clear() keeps the last read defaults for programs still
+                            # served, so a program that is gone drops its own here.
+                            self._state.forget_program(removed)
                         await self._event_processor.release_withdrawn_devices(withdrawn_pairs)
                         # Re-fetch DER controls before processing: data from discover() may be
                         # stale if controls were written during subscription reconciliation.

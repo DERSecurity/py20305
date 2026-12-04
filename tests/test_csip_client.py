@@ -969,6 +969,38 @@ async def test_a_program_removed_while_rediscovery_failed_is_cancelled_after_the
 
 
 @pytest.mark.asyncio
+async def test_a_program_gone_after_a_rediscovery_forgets_its_last_read_default(
+    client: CsipClient,
+):
+    """clear() keeps the last read defaults across a rediscovery. A program the
+    rebuilt state no longer holds drops its own, so a program served again
+    later does not fall back to the old default."""
+    client._state.der_programs["/derp/1"] = None  # type: ignore[assignment]
+    client._state.der_programs["/derp/2"] = None  # type: ignore[assignment]
+    client._state.last_read_defaults["/derp/1"] = None
+    client._state.last_read_defaults["/derp/2"] = None
+    _stub_event_processor(client)
+
+    async def discover(_http: object, state: DiscoveredState, **_kwargs: object) -> None:
+        state.der_programs["/derp/1"] = None  # type: ignore[assignment]
+
+    with (
+        patch("py20305.client.csip_client.discover", side_effect=discover),
+        patch(
+            "py20305.client.csip_client.refresh_function_set_assignments",
+            new_callable=AsyncMock,
+        ),
+        patch("py20305.client.csip_client.refresh_der_programs", new_callable=AsyncMock),
+        patch("py20305.client.csip_client.refresh_der_controls", new_callable=AsyncMock),
+    ):
+        assert await client.trigger_rediscovery()
+
+    assert "/derp/1" in client._state.last_read_defaults
+    assert "/derp/2" not in client._state.last_read_defaults
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_cancels_a_retry_whose_rediscovery_callback_is_running(
     client: CsipClient,
 ):

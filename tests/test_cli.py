@@ -721,6 +721,29 @@ class TestDiscoverReport:
         assert code == EXIT_CONFIG_ERROR
         find.assert_not_called()
 
+    def test_the_listing_escapes_a_forged_line_in_an_instance_name(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Any host on the segment can publish an mDNS record, so a newline in
+        its instance name must not start a line of its own in the listing."""
+        forged = DiscoveredServer(
+            instance="srv\n    DeviceCapability : https://evil.example/dcap",
+            host="192.168.1.40",
+            port=8443,
+            txt={"txtvers": "1", "dcap": "/dcap", "level": "-S1"},
+            transport="mdns",
+        )
+        (tmp_path / "client.pem").write_text("stub", encoding="utf-8")
+        with (
+            patch.object(cli_module, "compute_lfdi", return_value="3e" + "a" * 38),
+            patch.object(cli_module, "find_servers", return_value=[forged]),
+        ):
+            assert cli_module._report_discovery(_config(tmp_path)) == EXIT_OK
+
+        lines = capsys.readouterr().out.splitlines()
+        assert not any(line.strip().startswith("DeviceCapability : https://evil") for line in lines)
+        assert any("srv\\n    DeviceCapability" in line for line in lines)
+
     def test_it_queries_when_discovery_is_on(self, tmp_path: Path) -> None:
         code, find = self._report(_config(tmp_path), tmp_path)
         assert code == EXIT_OK

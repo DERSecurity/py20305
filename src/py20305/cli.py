@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from py20305._log import get_logger
+from py20305._log import get_logger, one_line
 from py20305.client import CsipClient, TlsConfig
 from py20305.client.dnssd import (
     DiscoveredServer,
@@ -1092,14 +1092,17 @@ def _report_discovery(config: ClientConfig) -> int:
 
     print(f"{len(servers)} server(s):")
     for server in servers:
+        # Every value below comes from an mDNS record that any host on the
+        # segment can publish. Escape CR and LF so a value cannot forge a line
+        # of the listing. The TXT dict prints as its repr, which escapes them.
         print()
-        print(f"  {server.instance}")
-        print(f"    DeviceCapability : {server.dcap_url}")
-        print(f"    transport        : {server.transport}")
-        print(f"    schema level     : {server.level} "
+        print(f"  {one_line(server.instance)}")
+        print(f"    DeviceCapability : {one_line(server.dcap_url)}")
+        print(f"    transport        : {one_line(server.transport)}")
+        print(f"    schema level     : {one_line(str(server.level))} "
               f"({'IEEE 2030.5-2018' if server.is_2018 else 'IEEE 2030.5-2023'})")
         if server.function_set_path:
-            print(f"    function set     : {server.function_set_path}")
+            print(f"    function set     : {one_line(server.function_set_path)}")
         described = ("txtvers", "dcap", "level", "path")
         extra = {k: v for k, v in server.txt.items() if k not in described}
         if extra:

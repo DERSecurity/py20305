@@ -25,6 +25,18 @@ from py20305.api.service import ClientAPIService, unavailable_time_body
 logger = get_logger(__name__)
 
 
+async def _json_body(request: Request) -> Any:
+    """Return the request's JSON body, or ``{}`` when it is not sent as JSON.
+
+    Compares the media type only, so ``application/json; charset=utf-8``,
+    which several HTTP clients send by default, counts as JSON.
+    """
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        return {}
+    return await request.json()
+
+
 def create_client_router(
     service_getter: Callable[[], ClientAPIService | None],
 ) -> APIRouter:
@@ -402,11 +414,7 @@ def create_client_router(
         service = service_getter()
         if service is None:
             return {"status": "error", "detail": "not_connected"}
-        body = (
-            await request.json()
-            if request.headers.get("content-type") == "application/json"
-            else {}
-        )
+        body = await _json_body(request)
         alarm_status = body.get("alarm_status", 1) if isinstance(body, dict) else 1
         details = body.get("details") if isinstance(body, dict) else None
         return await service.trigger_log_event(alarm_status=alarm_status, details=details)
@@ -455,20 +463,16 @@ def create_client_router(
 
         Used by the CSIP conformance test COMM-004. JSON body: ``cert_path`` and
         ``key_path``, file paths on the client host. With either missing,
-        nothing changes.
+        nothing changes and the answer is an error.
         """
         service = service_getter()
         if service is None:
             return {"status": "error", "detail": "not_connected"}
-        body = (
-            await request.json()
-            if request.headers.get("content-type") == "application/json"
-            else {}
-        )
+        body = await _json_body(request)
         cert_path = body.get("cert_path", "") if isinstance(body, dict) else ""
         key_path = body.get("key_path", "") if isinstance(body, dict) else ""
         if not cert_path or not key_path:
-            return {"status": "ok"}
+            return {"status": "error", "detail": "cert_path and key_path are required"}
         return await service.set_cert_type(cert_path, key_path)
 
     # -----------------------------------------------------------------

@@ -290,6 +290,27 @@ class TestProgramOnlyProcess:
         finally:
             await client.shutdown()
 
+    async def test_set_assignments_does_not_claim_other_resources_while_it_reads(
+        self, aiohttp_server
+    ):
+        fake = FakeTreeServer(devices=3)
+        base_url = await _serve(aiohttp_server, fake)
+        client = _program_process(base_url, [_fsa(0)])
+        try:
+            await client.connect()
+            fake.hold = f"{_fsa(2)}/derp"
+            update = asyncio.create_task(client.set_assignments([_fsa(2)]))
+            await fake.reached.wait()
+
+            # An EndDevice is never a program-only process's to act for.
+            claimed = client.acts_for_resource("/edev/1")
+
+            fake.release.set()
+            await update
+            assert claimed is False
+        finally:
+            await client.shutdown()
+
     async def test_on_programs_read_may_call_set_assignments_after_a_rediscovery(
         self, aiohttp_server
     ):
