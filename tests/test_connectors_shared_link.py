@@ -25,6 +25,17 @@ from py20305.connectors.shared_link import (
 pytestmark = pytest.mark.timeout(20)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_registry(monkeypatch):
+    """Give each test an empty link registry.
+
+    The registry is process-wide. A link a test leaves behind would be returned
+    to a later test, in any file, that names the same port.
+    """
+    monkeypatch.setattr(shared_link_module, "_LINKS", {})
+    monkeypatch.setattr(shared_link_module, "_KEY_OF_SPELLING", {})
+
+
 def _join(thread: threading.Thread) -> None:
     """Wait for a worker, and fail the test if it never finishes.
 

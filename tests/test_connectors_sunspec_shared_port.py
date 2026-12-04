@@ -173,6 +173,9 @@ class _TrunkPort:
 def trunks(monkeypatch, request):
     """Return a function that attaches a simulated trunk and gives its port name."""
     by_port: dict[str, _Trunk] = {}
+    # The link registry is process-wide; start each test with an empty one.
+    monkeypatch.setattr(shared_link_module, "_LINKS", {})
+    monkeypatch.setattr(shared_link_module, "_KEY_OF_SPELLING", {})
 
     def open_port(**kwargs):
         return _TrunkPort(by_port[kwargs["port"]], kwargs["timeout"])
