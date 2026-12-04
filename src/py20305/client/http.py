@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
-import logging
 import re
 import ssl
 import time
@@ -20,6 +19,7 @@ import aiohttp
 from lxml import etree
 from yarl import URL
 
+from py20305._log import get_logger
 from py20305.client.comm_loss_simulation import (
     CommLossSimulation,
     GatedSession,
@@ -89,7 +89,7 @@ if TYPE_CHECKING:
     from py20305.client.request_budget import RequestLimiter
     from py20305.client.traffic_recorder import TrafficRecorder
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 T = TypeVar("T")
 

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from collections.abc import Awaitable, Callable
 
+from py20305._log import get_logger
 from py20305.client.errors import Sep2ConnectionError, Sep2ProtocolError
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _SKIP_LOG_THROTTLE = 30.0  # seconds between "skip" log messages per key
 

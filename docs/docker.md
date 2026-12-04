@@ -15,6 +15,12 @@ The build produces a wheel in one stage and installs it in another, so what
 runs is the same artifact `pip install py20305` would fetch rather than a
 source checkout.
 
+The dependencies are the versions `uv.lock` pins, the ones CI tests against,
+and pip checks each file against the hash recorded in the lock before
+installing it. The base images are pinned by digest. Rebuilding the same
+commit therefore installs the same dependency versions, whatever has been
+released since. A version only changes when the lock does.
+
 By default the image includes the `cli` and `sunspec` extras. The
 management API is deliberately not among them — it serves on a port, and an
 image that never serves it should not carry a web framework. Build with a

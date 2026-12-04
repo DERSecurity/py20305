@@ -15,11 +15,13 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Installs build, setuptools and twine at the versions uv.lock pins.
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
-      - run: pip install build twine
+          activate-environment: true
+      - run: uv sync --locked --only-group release
       - name: The tag must be the version the package says it is
         # A tag that disagrees with pyproject would publish a release whose
         # installed version contradicts its own announcement.
@@ -28,7 +30,9 @@ jobs:
           version=$(grep -Po '^version = "\K[^"]+' pyproject.toml)
           test "$tag" = "$version" || { echo "tag v$tag but pyproject says $version"; exit 1; }
       - name: Build sdist and wheel
-        run: python -m build
+        # No isolation, so the build uses the setuptools installed above
+        # rather than downloading the newest one.
+        run: python -m build --no-isolation
       - name: Check package metadata
         run: twine check dist/*
       - name: Verify the schemas ship inside the wheel
@@ -36,7 +40,7 @@ jobs:
         # working and schema validation silently unavailable.
         run: |
           python -m zipfile -l dist/*.whl | grep -c 'schemas/.*\.xsd' |             xargs -I{} sh -c 'test {} -eq 8 || { echo "expected 8 XSDs in the wheel, found {}"; exit 1; }'
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
@@ -56,7 +60,7 @@ jobs:
       # The OIDC token is the credential; nothing else is granted.
       id-token: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
@@ -74,12 +78,12 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
 
@@ -107,7 +111,7 @@ jobs:
             --library \
             --out-dir dist/sbom
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
           path: dist/sbom/
@@ -118,11 +122,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sbom
           path: dist/

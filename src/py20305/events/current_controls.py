@@ -6,10 +6,11 @@ enabling construction of CurrentDERControls resources for PUT to the server.
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from py20305._log import get_logger
+
+logger = get_logger(__name__)
 
 
 class CurrentControlsTracker:

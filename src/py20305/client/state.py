@@ -105,10 +105,43 @@ class DerProgramState:
     #: adds a control between two page reads shifts the later pages, so a list
     #: read in more than one page can miss a control it still serves.
     der_controls_pages: int = 0
+    #: True when the last read of the DefaultDERControl failed or did not parse,
+    #: so ``default_dercontrol`` is not what the server serves. ``None`` there
+    #: then means "unknown", not "removed", and the event processor does not
+    #: release the default's values on the strength of it.
+    default_dercontrol_unread: bool = False
     #: Read ticket of the read that last set each child resource, by resource
     #: name. Discovery drops a read that finishes after a newer read of the same
     #: resource has already set it, so older data cannot overwrite newer data.
     read_tickets: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class AssignmentState:
+    """One FunctionSetAssignments a program-only client reads the DERPrograms of.
+
+    A client built with ``assignments`` (see
+    :class:`~py20305.client.csip_client.CsipClient`) walks no EndDevice. It
+    reads each FunctionSetAssignments it is given by href, the DERProgramList
+    that names, and every DERProgram on it. ``href`` may also be the
+    DeviceCapability's DERProgramListLink, which serves an EndDevice that has
+    no FunctionSetAssignments; ``fsa`` is then None.
+    """
+
+    href: str
+    #: The FunctionSetAssignments as last read; None before a successful read,
+    #: and for the DeviceCapability's DERProgramList.
+    fsa: FunctionSetAssignments1 | None = None
+    #: The DERProgramList the assignment names, or None when it names none.
+    derp_list_href: str | None = None
+    #: Whether the FunctionSetAssignments has been read. False after a failed
+    #: read, so the next program poll reads it again.
+    read: bool = False
+    #: Whether the DERProgramList has been read through at least once.
+    programs_read: bool = False
+    #: The DERPrograms the DERProgramList named when it was last read, in list order.
+    program_hrefs: list[str] = field(default_factory=list)
+    derp_list_subscribable: bool = False
 
 
 @dataclass
@@ -229,6 +262,11 @@ class DiscoveredState:
     self_device: SelfDeviceState | None = None
     end_devices: dict[str, EndDeviceState] = field(default_factory=dict)
     der_programs: dict[str, DerProgramState] = field(default_factory=dict)
+    #: The latest DefaultDERControl each program's reads returned, by program
+    #: href, None for one confirmed absent. Kept across :meth:`clear`, so a
+    #: default whose read fails during a rediscovery falls back to the last
+    #: one the server served, not to one the event processor saw earlier.
+    last_read_defaults: dict[str, DefaultDercontrol | None] = field(default_factory=dict)
     device_mapping: DeviceMapping = field(default_factory=DeviceMapping)
     poll_rates: dict[str, int | None] = field(default_factory=dict)
     csip_aus_mode: bool = False
@@ -259,6 +297,10 @@ class DiscoveredState:
     #: Previous FSA hrefs per edev (Gap 3): tracks removals between polls
     previous_fsa_hrefs: dict[str, set[str]] = field(default_factory=dict)
 
+    #: The FunctionSetAssignments a program-only client reads, keyed by href.
+    #: Empty in any other client. See :class:`AssignmentState`.
+    assignments: dict[str, AssignmentState] = field(default_factory=dict)
+
     def clear(self) -> None:
         """Reset all discovered state for rediscovery."""
         self.dcap = None
@@ -278,6 +320,18 @@ class DiscoveredState:
         self.fsa_time.clear()
         self.fsa_time_hrefs.clear()
         self.previous_fsa_hrefs.clear()
+        self.assignments.clear()
+
+    def forget_program(self, program_href: str) -> None:
+        """Drop a program the server no longer serves.
+
+        Removes its state, its device mapping and its last read default. The
+        last read default outlives :meth:`clear` for programs that are still
+        served, so it is dropped here, where a program is known to be gone.
+        """
+        self.der_programs.pop(program_href, None)
+        self.device_mapping.remove_program(program_href)
+        self.last_read_defaults.pop(program_href, None)
 
     def programs_from_fsa(self, fsa_href: str) -> list[str]:
         """Return program hrefs discovered from a given FSA."""

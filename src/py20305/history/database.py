@@ -21,7 +21,6 @@ loop.
 from __future__ import annotations
 
 import contextlib
-import logging
 import os
 import queue
 import sqlite3
@@ -32,7 +31,9 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from py20305._log import get_logger
+
+logger = get_logger(__name__)
 
 #: How often, at most, a write also prunes rows past the retention period.
 #: Pruning on every write would scan the time indexes once per row.

@@ -2538,6 +2538,10 @@ class TestMupRecreatedInTheRefusedCycle:
     async def test_a_refused_readings_post_is_followed_by_a_mup_re_post_and_the_readings(
         self, manager, mock_client, status
     ):
+        # Each readings POST sets nextUpdateTime from now() when it is sent. Hold
+        # the clock, so the two POSTs cannot fall on either side of a second and
+        # differ in that field alone.
+        manager._timebase.now = MagicMock(return_value=1_700_000_000.0)
         manager.start_metering(SAMPLE_LFDI, post_rate=300)
         await manager._metering_cycle(SAMPLE_LFDI.lower())
         calls = _post_script(

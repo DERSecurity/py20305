@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import enum
-import logging
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from py20305._log import get_logger
 from py20305.events.modes_bitmask import build_modes_responded, build_modes_responded2
 
 if TYPE_CHECKING:
@@ -24,8 +24,13 @@ from py20305.connectors.control_errors import (
     OptOutError,
 )
 from py20305.models.sep.sep import (
+    DefaultDercontrol1,
+    DefaultDercontrolResponse,
+    DefaultDercontrolType,
     Dercontrol1,
+    DercontrolBase,
     DercontrolResponse,
+    DercontrolType2,
     MRidtype,
     PriceResponse,
     TimeTariffInterval1,
@@ -33,7 +38,7 @@ from py20305.models.sep.sep import (
 )
 from py20305.server_profile import ServerProfile
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ResponseCode(enum.IntEnum):
@@ -457,6 +462,92 @@ async def post_der_response(
         # Cancellation still propagates; only the claim is given back.
         if not sent:
             tracker.release(mrid, code, lfdi)
+
+
+async def post_default_response(
+    http: Sep2Client,
+    dderc: DefaultDercontrol1,
+    code: ResponseCode,
+    lfdi: bytes,
+    tracker: ResponseTracker,
+    *,
+    modes: DercontrolBase,
+    now_ts: int | None = None,
+    supported_modes2: int | None = None,
+) -> bool:
+    """Post a DefaultDERControlResponse for ``dderc`` to its replyTo.
+
+    ``modes`` holds the DERControl Modes the response applies to: a
+    DERControlBase with only those elements set. Nothing is sent when the
+    default's responseRequired does not ask for ``code`` or it names no
+    replyTo.
+
+    Not deduplicated on (mRID, code, LFDI) as event responses are: a default
+    keeps its mRID while the server removes one value and then another, and
+    each removal is its own response. The caller posts each removal once.
+
+    Returns True when nothing more is owed: the response was posted, or none
+    was asked for. False when the POST failed, so the caller can try again.
+    """
+    mrid = dderc.m_rid.value
+    if not response_required_allows(dderc.response_required, code):
+        logger.debug(
+            "responseRequired=%s does not request %s; skipping default response mrid=%s",
+            (dderc.response_required or b"\x00").hex(),
+            code.name,
+            mrid.hex()[:8],
+        )
+        return True
+    path = dderc.reply_to
+    if not path:
+        logger.debug(
+            "No replyTo on default control mrid=%s; skipping %s response",
+            mrid.hex()[:8],
+            code.name,
+        )
+        return True
+
+    now_ts = now_ts if now_ts is not None else int(time.time())
+    try:
+        profile = http.profile
+        modes2 = (
+            build_modes_responded2(modes, profile.mask_modes2(supported_modes2 or 0))
+            if profile.sends_modes_responded2
+            else None
+        )
+        response = DefaultDercontrolResponse(
+            end_device_lfdi=lfdi,
+            status=code.value,
+            subject=MRidtype(value=mrid),
+            created_date_time=TimeType(value=now_ts),
+            # The removal concerns DERControl Modes; no DefaultDERControl
+            # setting (setGradW and the enter-service settings) is reported.
+            defaults_responded=DefaultDercontrolType(value=b"\x00\x00\x00\x00"),
+            modes_responded=build_modes_responded(modes),
+            modes_responded2=modes2
+            if modes2 is not None
+            else DercontrolType2(value=b"\x00\x00\x00\x00"),
+        )
+        await http.post(path, response)
+    except Exception as exc:
+        logger.warning(
+            "Failed to post default response mrid=%s code=%s",
+            mrid.hex()[:8],
+            code.name,
+            exc_info=True,
+        )
+        tracker.notify(mrid, code, lfdi, now_ts, error=str(exc))
+        return False
+    tracker.mark_sent(mrid, code, lfdi, now_ts)
+    tracker.notify(mrid, code, lfdi, now_ts)
+    logger.info(
+        "Default response posted: mrid=%s lfdi=%s %s -> %s",
+        mrid.hex()[:8],
+        lfdi.hex()[:8].upper(),
+        code.name,
+        path,
+    )
+    return True
 
 
 async def post_price_response(

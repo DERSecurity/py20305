@@ -14,7 +14,6 @@ in its own application already has configuration of its own and should build
 from __future__ import annotations
 
 import json
-import logging
 import warnings
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -29,12 +28,13 @@ from pydantic import (
     model_validator,
 )
 
+from py20305._log import get_logger
 from py20305.client.dnssd.wire import DEFAULT_SERVICE, validate_service, validate_subtype
 from py20305.connectors.config import DeviceConfig
 from py20305.history.config import HistoryConfig
 from py20305.server_profile import Edition, ServerProfile
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: Suffixes understood by :func:`load_config`.
 _YAML_SUFFIXES = {".yaml", ".yml"}

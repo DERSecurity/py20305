@@ -6,15 +6,15 @@ Captures the last control params for each method for test inspection.
 
 from __future__ import annotations
 
-import logging
 import time
 from typing import Any
 
+from py20305._log import get_logger
 from py20305.connectors.base import BaseConnector, ConnectorPayload
 from py20305.connectors.modes import ALL_ELEMENTS
 from py20305.connectors.reading import Reading
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class PrintDemoConnector(BaseConnector):

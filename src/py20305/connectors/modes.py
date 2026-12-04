@@ -22,13 +22,13 @@ envelope limits and the DefaultDERControl settings.
 
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import dataclass
 from typing import Any
 
 from xsdata_pydantic.bindings import XmlContext
 
+from py20305._log import get_logger
 from py20305.models.csipaus.elements import doe_limits
 from py20305.models.sep.sep import (
     DefaultDercontrol1,
@@ -36,7 +36,7 @@ from py20305.models.sep.sep import (
     Dercurve1,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: Value kinds, which say how an element's value is read.
 CURVE = "curve"

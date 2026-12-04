@@ -18,16 +18,16 @@ from __future__ import annotations
 
 import _ssl
 import hashlib
-import logging
 import ssl
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import aiohttp
 
+from py20305._log import get_logger
 from py20305.client.tls import CertChainError, verify_ieee2030_5_chain
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)

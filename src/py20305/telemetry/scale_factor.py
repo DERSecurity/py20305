@@ -9,9 +9,9 @@ Ported from reference: csip_utils.py:16-127.
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
+from py20305._log import get_logger
 from py20305.models.sep.sep import (
     ActivePower,
     AmpereHour,
@@ -25,7 +25,7 @@ from py20305.models.sep.sep import (
     WattHour,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def float_to_int(value: float) -> tuple[int, int]:

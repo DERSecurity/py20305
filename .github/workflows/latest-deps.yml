@@ -22,12 +22,13 @@ jobs:
         # The floor and the ceiling of the supported range.
         python-version: ["3.11", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      # Deliberately not from the lock: this resolves the ranges the way pip
-      # does for a consumer.
+      # Deliberately not from the lock and not hash-checked: this job exists to
+      # install the newest releases the ranges allow, the way pip does for a
+      # consumer. Pinning it would test the lock a second time.
       - run: pip install --upgrade -e ".[dev]"
       - run: pip list
       - run: pytest tests -q

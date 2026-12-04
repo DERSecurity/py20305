@@ -12,7 +12,6 @@ opens no scope.
 from __future__ import annotations
 
 import asyncio
-import logging
 import ssl
 import time
 import uuid
@@ -23,6 +22,7 @@ from typing import Any
 import aiohttp
 from lxml import etree
 
+from py20305._log import get_logger
 from py20305.client.connector import Address, SocketPair, socket_pair_of
 from py20305.client.errors import (
     Sep2ConnectionError,
@@ -51,7 +51,7 @@ from py20305.observers import (
     redact_headers,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _SAFE_PARSER = etree.XMLParser(resolve_entities=False, no_network=True)
 

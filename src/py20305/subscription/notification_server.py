@@ -7,7 +7,6 @@ resources change. Runs in the same asyncio event loop as the client.
 from __future__ import annotations
 
 import asyncio
-import logging
 import ssl
 import time
 import uuid
@@ -17,10 +16,10 @@ from typing import TYPE_CHECKING, Literal
 from aiohttp import web
 from lxml import etree
 
+from py20305._log import get_logger, one_line
 from py20305.client.connector import SocketPair, socket_pair_of
 from py20305.client.exchange import bounded, endpoint, root_element, validate
 from py20305.client.tls import build_cipher_string
-from py20305.diagnostics import one_line
 from py20305.models.sep.sep import Notification
 from py20305.observers import (
     NO_OBSERVERS,
@@ -43,7 +42,7 @@ if TYPE_CHECKING:
     from py20305.client.tls import TlsConfig
     from py20305.client.traffic_recorder import TrafficRecorder
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _SAFE_PARSER = etree.XMLParser(resolve_entities=False, no_network=True)
 
@@ -93,7 +92,17 @@ class NotificationServer:
         traffic_recorder: TrafficRecorder | None = None,
         shutdown_timeout: float = 2.0,
         forward: NotificationForwarder | None = None,
+        forward_retry_after: int | None = None,
     ) -> None:
+        if forward_retry_after is not None and (
+            isinstance(forward_retry_after, bool)
+            or not isinstance(forward_retry_after, int)
+            or forward_retry_after <= 0
+        ):
+            raise ValueError(
+                "forward_retry_after must be a positive whole number of seconds, "
+                f"got {forward_retry_after!r}"
+            )
         self._host = host
         # How long stop() lets a request still being received finish. aiohttp's
         # own default is 60 s, so one peer that stalls part way through a POST
@@ -105,6 +114,7 @@ class NotificationServer:
         self._tls = tls
         self._on_notification = on_notification
         self._forward = forward
+        self._forward_retry_after = forward_retry_after
         self._client_cert_mode: ClientCertMode = client_cert_mode
         self._traffic_recorder = traffic_recorder
         self._app: web.Application | None = None
@@ -135,7 +145,8 @@ class NotificationServer:
         When set, the listener does not process notifications. It parses and
         checks each one as before, then awaits ``forward(body)`` and answers
         201 only after it returns. If it raises, the listener answers 503 so the
-        server knows the delivery failed. Use it to put each notification on a
+        server knows the delivery failed, with a ``Retry-After`` header when
+        :attr:`forward_retry_after` is set. Use it to put each notification on a
         queue that the process acting for the affected EndDevice reads, and
         hand it to :meth:`CsipClient.process_notification` there.
 
@@ -147,6 +158,17 @@ class NotificationServer:
     @forward.setter
     def forward(self, callback: NotificationForwarder | None) -> None:
         self._forward = callback
+
+    @property
+    def forward_retry_after(self) -> int | None:
+        """Seconds sent in ``Retry-After`` when :attr:`forward` raises, or None.
+
+        When set, the 503 that answers a notification the host could not take
+        carries ``Retry-After: <seconds>`` (RFC 9110 §10.2.3), so a server that
+        honors the header waits that long before it delivers the notification
+        again. None, the default, sends the 503 without the header.
+        """
+        return self._forward_retry_after
 
     @property
     def suspended(self) -> bool:
@@ -550,7 +572,9 @@ class NotificationServer:
         Answered after the host's coroutine returns, so a 201 tells the server
         the host has the notification. A failure answers 503 (RFC 9110
         §15.6.4, a temporary condition) rather than 201, so the server does not
-        take a notification nobody holds as delivered.
+        take a notification nobody holds as delivered. With
+        ``forward_retry_after`` set, the 503 carries ``Retry-After`` (RFC 9110
+        §10.2.3).
         """
         from py20305.diagnostics import report
 
@@ -570,7 +594,12 @@ class NotificationServer:
                 AnomalyCode.DROPPED_NOTIFICATION,
                 f"Notification for {resource} refused: the host did not accept it ({exc})",
             )
-            return web.Response(status=503, text="Notification not accepted")
+            headers = (
+                {"Retry-After": str(self._forward_retry_after)}
+                if self._forward_retry_after is not None
+                else None
+            )
+            return web.Response(status=503, text="Notification not accepted", headers=headers)
         return web.Response(status=201, text="Created")
 
     async def _safe_notify(self, notification: Notification) -> None:
@@ -671,6 +700,8 @@ def validate_notification(notification: Notification, raw_xml: bytes) -> bool:
     # For list resources, the type ends with "List"
     # For non-list resources, it doesn't
     # We validate structural consistency but don't reject unknown types
+    # Both values come from the peer. The package logger's filter escapes them too,
+    # but static analysis does not follow a logging filter.
     logger.debug(
         "Notification Resource xsi:type=%s for %s", one_line(xsi_type), one_line(subscribed or "")
     )

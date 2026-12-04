@@ -6,13 +6,13 @@ which is discovered on EndDevice resources during the discovery chain.
 
 from __future__ import annotations
 
-import logging
 import time
 from typing import Any
 
+from py20305._log import get_logger
 from py20305.server_profile import ServerProfile
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # IEEE 2030.5 PEN for standard log events
 IEEE_2030_5_PEN = 40732

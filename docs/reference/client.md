@@ -14,6 +14,8 @@ The protocol client: discovery, polling, mTLS transport and retry.
 
 ::: py20305.client.scope
 
+::: py20305.client.programs
+
 ::: py20305.client.request_budget
 
 ::: py20305.security.identity

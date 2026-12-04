@@ -8,7 +8,6 @@ Supports automatic renewal of subscriptions before server-side expiry.
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 import string
 import time
@@ -19,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, get_args
 from urllib.parse import urlsplit
 
+from py20305._log import get_logger
 from py20305.client.errors import Sep2ProtocolError
 from py20305.models.sep.sep import Subscription
 
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from py20305.client.http import Sep2Client
     from py20305.subscription.store import SubscriptionStore
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # HTTP statuses on a subscription renewal that signal "the server has
 # forgotten this subscription" (typically because the server restarted
@@ -268,6 +268,16 @@ class SubscriptionManager:
         # wires this to its trigger_rediscovery; the rediscovery primitive
         # has its own concurrency lock so duplicate firings collapse.
         self._on_subscription_lost = on_subscription_lost
+        #: Resources this manager has held a subscription to. A new subscription
+        #: to one of them re-establishes a lost one.
+        self._held_resources: set[str] = set()
+        #: Re-established subscriptions not yet reported, resource -> type.
+        self._reestablished: dict[str, str] = {}
+        #: Called with the ``(resource, resource type)`` pairs whose
+        #: subscription was re-established, so the owner can read them for
+        #: what changed while the subscription was missing
+        #: (IEEE 2030.5-2023 §8.9.3.4 g).
+        self.on_reestablished: Callable[[list[tuple[str, str]]], Awaitable[None]] | None = None
 
     def _find_active_for_resource(self, subscribed_resource: str) -> SubscriptionState | None:
         """Find an existing active subscription for a resource href."""
@@ -316,7 +326,7 @@ class SubscriptionManager:
             return
         for state in self._store.values():
             if state.resubscribe_suppressed:
-                self._store.remove(state.subscription_uri)
+                self._forget_subscription(state.subscription_uri)
 
     def _is_active(self, subscription_uri: str) -> bool:
         """Return whether the store holds an active record at ``subscription_uri`` now.
@@ -354,6 +364,41 @@ class SubscriptionManager:
         """Log that ``action`` was skipped because this manager does not maintain the set."""
         logger.info("Not %s: this manager does not maintain the subscription set", action)
 
+    def _forget_subscription(self, subscription_uri: str) -> None:
+        """Remove a subscription record, remembering that its resource was held."""
+        state = self._store.get(subscription_uri)
+        if state is not None:
+            self._held_resources.add(state.subscribed_resource)
+        self._store.remove(subscription_uri)
+
+    def _remember_held(self) -> None:
+        """Remember every resource the store holds a record for, active or not."""
+        self._held_resources.update(state.subscribed_resource for state in self._store.values())
+
+    def _note_created(self, subscribed_resource: str, resource_type: str, held: bool) -> None:
+        """Record a new subscription; queue it for reporting when it replaces a lost one."""
+        if held:
+            self._reestablished[subscribed_resource] = resource_type
+        self._held_resources.add(subscribed_resource)
+
+    async def report_reestablished(self) -> None:
+        """Hand the re-established subscriptions to ``on_reestablished`` and clear them.
+
+        A failure in the callback is logged; the resources' scheduled polls
+        still pick up their changes.
+        """
+        if not self._reestablished:
+            return
+        resources = list(self._reestablished.items())
+        self._reestablished.clear()
+        callback = self.on_reestablished
+        if callback is None:
+            return
+        try:
+            await callback(resources)
+        except Exception:
+            logger.warning("Reading re-established subscriptions failed", exc_info=True)
+
     async def subscribe(
         self,
         sub_list_href: str,
@@ -377,6 +422,8 @@ class SubscriptionManager:
         Returns:
             SubscriptionState on success, None on failure.
         """
+        self._remember_held()
+        held = subscribed_resource in self._held_resources
         # Dedup: return existing active subscription for the same resource
         existing = self._find_active_for_resource(subscribed_resource)
         if existing is not None:
@@ -448,6 +495,7 @@ class SubscriptionManager:
                     unmanaged=True,
                 )
                 self._store.put(state)
+                self._note_created(subscribed_resource, resource_type, held)
                 return state
 
             from py20305.diagnostics import report
@@ -470,6 +518,7 @@ class SubscriptionManager:
             sub_list_href=sub_list_href,
         )
         self._store.put(state)
+        self._note_created(subscribed_resource, resource_type, held)
         logger.info("Subscribed to %s (%s) -> %s", subscribed_resource, resource_type, location)
         return state
 
@@ -488,7 +537,7 @@ class SubscriptionManager:
             return False
         state = self._store.get(subscription_uri)
         if state is not None and state.unmanaged:
-            self._store.remove(subscription_uri)
+            self._forget_subscription(subscription_uri)
             logger.info("Removed unmanaged subscription %s", subscription_uri)
             return True
 
@@ -496,10 +545,10 @@ class SubscriptionManager:
             await self._client.delete(subscription_uri)
         except Exception:
             logger.warning("Failed to cancel subscription %s", subscription_uri, exc_info=True)
-            self._store.remove(subscription_uri)
+            self._forget_subscription(subscription_uri)
             return False
 
-        self._store.remove(subscription_uri)
+        self._forget_subscription(subscription_uri)
         logger.info("Cancelled subscription %s", subscription_uri)
         return True
 
@@ -557,7 +606,7 @@ class SubscriptionManager:
             await asyncio.gather(*tasks, return_exceptions=True)
             # Always clear all local state -- stale entries block re-subscription
             for uri in uris:
-                self._store.remove(uri)
+                self._forget_subscription(uri)
 
     async def reconcile(
         self,
@@ -614,7 +663,7 @@ class SubscriptionManager:
                 # Clean up stale cancelled entries. A status=1 record stays: it
                 # tells every manager sharing the store not to subscribe again.
                 if self.maintains_set and not state.resubscribe_suppressed:
-                    self._store.remove(state.subscription_uri)
+                    self._forget_subscription(state.subscription_uri)
                 continue
             old_by_resource[state.subscribed_resource] = state
 
@@ -652,7 +701,7 @@ class SubscriptionManager:
                 return_exceptions=True,
             )
             for uri, ok in zip(cancel_uris, cancel_outcomes, strict=True):
-                self._store.remove(uri)
+                self._forget_subscription(uri)
                 result.cancelled += 1
                 if isinstance(ok, BaseException) or not ok:
                     result.cancel_errors += 1
@@ -673,7 +722,7 @@ class SubscriptionManager:
                         continue
                     # Renewal failed -- subscription is stale on server.
                     # Cancel local state and fall through to CREATE.
-                    self._store.remove(state.subscription_uri)
+                    self._forget_subscription(state.subscription_uri)
                     create_resources.add(resource)
                     result.cancelled += 1
                 else:
@@ -808,7 +857,7 @@ class SubscriptionManager:
                 # so what we report/cancel/renew matches what the server holds.
                 server_uri = server_uri_by_resource.get(state.subscribed_resource)
                 if server_uri is not None and server_uri != state.subscription_uri:
-                    self._store.remove(state.subscription_uri)
+                    self._forget_subscription(state.subscription_uri)
                     state.subscription_uri = server_uri
                     self._store.put(state)
                     adopted += 1
@@ -832,7 +881,7 @@ class SubscriptionManager:
                         "(rediscovery re-subscribes)",
                         state.subscribed_resource,
                     )
-                    self._store.remove(state.subscription_uri)
+                    self._forget_subscription(state.subscription_uri)
                     dropped += 1
                 continue
             logger.info(
@@ -843,7 +892,7 @@ class SubscriptionManager:
             # active local state). Restore it if the re-POST fails transiently, so
             # the next reconcile retries instead of silently forgetting the sub
             # (which, if it were the last one, would stop the reconcile poll).
-            self._store.remove(state.subscription_uri)
+            self._forget_subscription(state.subscription_uri)
             if await self.subscribe(sub_list_href, state.subscribed_resource, state.resource_type):
                 re_established += 1
             else:
@@ -952,7 +1001,7 @@ class SubscriptionManager:
             elif local is not None:
                 # Tracked under an href the server no longer lists: re-key it.
                 keep = hrefs[0]
-                self._store.remove(local.subscription_uri)
+                self._forget_subscription(local.subscription_uri)
                 local.subscription_uri = keep
                 local.sub_list_href = sub_list_href
                 self._store.put(local)
@@ -1057,7 +1106,7 @@ class SubscriptionManager:
         from py20305.subscription.store import subscription_from_record
 
         for state in self._store.values():
-            self._store.remove(state.subscription_uri)
+            self._forget_subscription(state.subscription_uri)
         for entry in data.get("subscriptions", []):
             self._store.put(subscription_from_record(entry))
 
@@ -1083,7 +1132,7 @@ class SubscriptionManager:
             if await self.renew(uri):
                 valid += 1
             elif self._is_active(uri):
-                self._store.remove(uri)
+                self._forget_subscription(uri)
                 removed += 1
                 logger.info("Removed stale subscription %s (%s)", uri, state.resource_type)
         return valid, removed
@@ -1145,12 +1194,14 @@ class SubscriptionManager:
         # href was recorded falls back to its parent path.
         sub_list_href = state.sub_list_href or subscription_uri.rsplit("/", 1)[0]
 
+        recreated = False
         if self._renewal_method == "put":
             try:
                 await self._client.put(subscription_uri, sub)
             except Sep2ProtocolError as exc:
                 if exc.status_code not in _PUT_RENEWAL_FALLBACK_STATUSES:
                     return self._renewal_rejected(subscription_uri, exc)
+                recreated = True
                 logger.info(
                     "PUT renewal of %s returned HTTP %d; creating a new subscription on %s",
                     subscription_uri,
@@ -1180,12 +1231,17 @@ class SubscriptionManager:
             return self._changed_during_renewal(subscription_uri)
         if location and location != subscription_uri:
             # Server returned a new URI on renewal
-            self._store.remove(subscription_uri)
+            self._forget_subscription(subscription_uri)
             state.subscription_uri = location
 
         state.created_at = time.time()
         self._store.put(state)
         logger.info("Renewed subscription %s (%s)", subscription_uri, state.resource_type)
+        if recreated:
+            # The server no longer held the subscription, so notifications for
+            # the resource stopped until now.
+            self._note_created(state.subscribed_resource, state.resource_type, True)
+            await self.report_reestablished()
         return True
 
     @staticmethod

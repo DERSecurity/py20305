@@ -840,6 +840,39 @@ async def test_refresh_derp_prunes_stale_programs():
 
 
 @pytest.mark.asyncio
+async def test_refresh_derp_forgets_the_last_read_default_of_a_pruned_program():
+    """A pruned program's last read default is dropped with it, so a program
+    served again later does not fall back to the old one."""
+    edev = _make_edev("/edev/1")
+    edev.function_set_assignments_list_link = FunctionSetAssignmentsListLink(href="/edev/1/fsa")
+
+    fsa = _make_fsa("/fsa/1", derp_list_href="/fsa/1/derp")
+    derp1 = _make_derp("/derp/1", primacy=5)
+    derp2 = _make_derp("/derp/2", primacy=10)
+
+    client = _MockClient(
+        {
+            "/dcap": _make_dcap(),
+            "/tm": _make_time(),
+            "/edev": _make_edev_list(edev),
+            "/edev/1/fsa": _make_fsa_list(fsa),
+            "/fsa/1/derp": _make_derp_list(derp1, derp2),
+        }
+    )
+
+    state = DiscoveredState()
+    await discover(client, state)  # type: ignore[arg-type]
+    state.last_read_defaults["/derp/1"] = None
+    state.last_read_defaults["/derp/2"] = None
+
+    client._responses["/fsa/1/derp"] = _make_derp_list(derp1)
+    await refresh_der_programs(client, state)  # type: ignore[arg-type]
+
+    assert "/derp/1" in state.last_read_defaults
+    assert "/derp/2" not in state.last_read_defaults
+
+
+@pytest.mark.asyncio
 async def test_refresh_derp_preserves_programs_from_404_fsa():
     """Programs from FSAs returning 404 are preserved (can't verify removal)."""
     edev = _make_edev("/edev/1")
@@ -2559,6 +2592,45 @@ async def test_refresh_derp_keeps_the_pairs_of_a_device_whose_program_list_was_n
     await refresh_der_programs(client, state)  # type: ignore[arg-type]
 
     assert state.device_mapping.program_to_devices["/derp/1"] == ["/edev/1", "/edev/2"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_derp_keeps_a_program_mapped_to_a_device_whose_list_is_unread():
+    """The program first named by a withdrawn FSA stays while an unread list may name it."""
+    client, _ = _two_devices_one_program()
+    state = DiscoveredState()
+    await discover(client, state)  # type: ignore[arg-type]
+    assert state.der_programs["/derp/1"].discovered_from_fsa_href == "/fsa/1"
+
+    client._responses["/fsa/1/derp"] = _make_derp_list()
+    client._responses["/fsa/2/derp"] = []
+    removed = await refresh_der_programs(client, state)  # type: ignore[arg-type]
+
+    assert removed == []
+    assert "/derp/1" in state.der_programs
+    assert state.device_mapping.program_to_devices["/derp/1"] == ["/edev/2"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_derp_keeps_a_source_program_mapped_to_a_device_the_source_cannot_judge():
+    """A source that gives no programs for one assignment and does not know another."""
+    client, _ = _two_devices_one_program(second_device_fsas=("/fsa/2", "/fsa/3"))
+    state = DiscoveredState()
+    await discover(client, state)  # type: ignore[arg-type]
+
+    class Source:
+        async def programs_for(self, assignment_href: str) -> list[Any] | None:
+            return None if assignment_href == "/fsa/3" else []
+
+    removed = await refresh_der_programs(
+        client,  # type: ignore[arg-type]
+        state,
+        program_source=Source(),  # type: ignore[arg-type]
+    )
+
+    assert removed == []
+    assert "/derp/1" in state.der_programs
+    assert state.device_mapping.program_to_devices["/derp/1"] == ["/edev/2"]
 
 
 @pytest.mark.asyncio

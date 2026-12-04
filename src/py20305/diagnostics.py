@@ -37,12 +37,14 @@ from __future__ import annotations
 import logging
 import sys
 import threading
-import traceback
 import uuid
 from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
+
+from py20305._log import get_logger
+from py20305._log import one_line as _one_line
 
 Level = Literal["errors", "warnings", "info"]
 
@@ -223,7 +225,10 @@ class DiagnosticsStore:
 # ---------------------------------------------------------------------------
 
 _store: DiagnosticsStore | None = None
-_logger = logging.getLogger("py20305.diagnostics")
+
+#: Return ``text`` with CR and LF escaped. Kept here for callers that import it from this module.
+one_line = _one_line
+_logger = get_logger("py20305.diagnostics")
 
 
 def init_store(store: DiagnosticsStore | None = None) -> DiagnosticsStore:
@@ -239,14 +244,6 @@ def init_store(store: DiagnosticsStore | None = None) -> DiagnosticsStore:
     global _store
     _store = store if store is not None else DiagnosticsStore()
     return _store
-
-
-def one_line(text: str) -> str:
-    """Return ``text`` with CR and LF escaped, so it cannot start a new log line.
-
-    Use it on any value from a peer or a request before it is logged.
-    """
-    return text.replace("\r", "\\r").replace("\n", "\\n")
 
 
 def get_store() -> DiagnosticsStore | None:
@@ -295,14 +292,11 @@ def report(
     exc = exc_info if isinstance(exc_info, BaseException) else None
     if exc_info is True:
         exc = sys.exc_info()[1]
-    if exc is None:
-        log_message = one_line(message)
-    else:
-        # A logging formatter would append the traceback unescaped, so format
-        # it here and escape it with the message.
-        trace = "".join(traceback.format_exception(exc)).rstrip()
-        log_message = one_line(f"{message}\n{trace}")
-    _logger.log(log_level, log_message)
+    # The message goes to the logger without arguments, so a "%" in it is not
+    # interpolated. It is escaped here as well as by the package logger's filter,
+    # which appends the traceback and escapes CR and LF: static analysis does not
+    # follow a logging filter, and escaping twice changes nothing.
+    _logger.log(log_level, one_line(message), exc_info=exc)
     store = _store
     if store is None:
         return

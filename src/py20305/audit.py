@@ -21,19 +21,19 @@ from being applied is worse than no trail.
 from __future__ import annotations
 
 import itertools
-import logging
 import re
 import uuid
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from py20305._log import get_logger
 from py20305.observers import AuditObserver, AuditRecord, ObserverGuard
 
 if TYPE_CHECKING:
     from py20305.history.events import EventHistory
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: Version of the record shapes below. Bumped on any change a consumer would
 #: have to handle.

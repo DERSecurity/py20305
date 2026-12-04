@@ -328,15 +328,13 @@ class TestWithdrawal:
         }
         assert all(params == {"enabled": False} for _, params in DISABLE_CALLS)
 
-    def test_an_event_end_withdraws_all_but_connect_energize_and_the_permits(self) -> None:
+    def test_an_event_end_withdraws_every_mode_connect_and_energize_included(self) -> None:
         from py20305.connectors.dispatcher import FIELD_DISABLE_CALLS
 
-        kept = {
-            "op_mod_connect",
-            "op_mod_energize",
-            "op_mod_grid_connect_permit",
-            "op_mod_island_permit",
-        }
         assert set(FIELD_DISABLE_CALLS) == (
-            {e.field for e in CONTROL_ELEMENTS} - kept | {e.element for e in DOE_ELEMENTS}
+            {e.field for e in CONTROL_ELEMENTS} | {e.element for e in DOE_ELEMENTS}
+        )
+        assert FIELD_DISABLE_CALLS["op_mod_connect"] == (
+            "update_op_mod_connect",
+            {"enabled": False},
         )

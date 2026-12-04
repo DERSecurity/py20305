@@ -15,16 +15,17 @@ the API stay up while the client is still trying to reach the server.
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
 
+from py20305._log import get_logger
+
 if TYPE_CHECKING:
     from py20305.api.service import ClientAPIService
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def create_app(
