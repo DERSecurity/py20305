@@ -24,6 +24,7 @@ import pytest
 serial = pytest.importorskip("serial", reason="needs the sunspec extra (pyserial)")
 mb = pytest.importorskip("sunspec2.modbus.modbus", reason="needs the sunspec extra (pysunspec2)")
 
+from py20305.connectors import shared_link as shared_link_module  # noqa: E402
 from py20305.connectors.errors import ConnectorConnectionError  # noqa: E402
 from py20305.connectors.shared_link import serial_link  # noqa: E402
 from py20305.connectors.sunspec._modbus import SunSpecModbusConnector  # noqa: E402
@@ -56,6 +57,16 @@ def _sunspec_map(unit: int) -> dict[int, int]:
     return registers
 
 
+class _TermiosError(Exception):
+    """Stands in for ``termios.error``, which is not an ``OSError``.
+
+    pyserial's input flush on POSIX calls ``termios.tcflush`` unguarded, and on
+    a tty whose USB adapter was removed that raises
+    ``termios.error(5, 'Input/output error')``. ``termios`` does not exist on
+    Windows, so the suite raises this instead.
+    """
+
+
 class _Trunk:
     """A simulated half-duplex serial trunk with one device per unit ID."""
 
@@ -65,6 +76,11 @@ class _Trunk:
         self.silent: set[int] = set()
         #: The adapter is gone: the port cannot be opened or used.
         self.unplugged = False
+        #: Bumped when the adapter is removed and plugged back in. A handle
+        #: opened before that is dead, while a new open works.
+        self.generation = 0
+        #: What the input flush of a dead handle raises.
+        self.dead_flush_error = lambda: _TermiosError(5, "Input/output error")
         #: Times the port was opened.
         self.opens = 0
         #: Requests sent while an earlier exchange was still in progress.
@@ -73,6 +89,10 @@ class _Trunk:
         self.on_request = None
         self._busy = False
         self._response = b""
+
+    def replug(self) -> None:
+        """Remove the adapter and plug it back in: open handles die, new opens work."""
+        self.generation += 1
 
     def request(self, frame: bytes) -> None:
         if self._busy:
@@ -114,13 +134,27 @@ class _TrunkPort:
         trunk.opens += 1
         self._trunk = trunk
         self._timeout = timeout
+        self._generation = trunk.generation
+        # pyserial leaves this True on a handle whose adapter was removed.
         self.is_open = True
 
     def _check(self) -> None:
-        if self._trunk.unplugged or not self.is_open:
+        if self._trunk.unplugged or not self.is_open or self._dead():
             raise serial.SerialException("device disconnected")
 
+    def _dead(self) -> bool:
+        return self._generation != self._trunk.generation
+
+    @property
+    def in_waiting(self) -> int:
+        if self._dead():
+            raise OSError(5, "Input/output error")
+        self._check()
+        return 0
+
     def flushInput(self) -> None:  # noqa: N802 - pyserial's name
+        if self._dead():
+            raise self._trunk.dead_flush_error()
         self._check()
 
     def write(self, frame: bytes) -> None:
@@ -143,6 +177,15 @@ def trunks(monkeypatch, request):
     def open_port(**kwargs):
         return _TrunkPort(by_port[kwargs["port"]], kwargs["timeout"])
 
+    # Every spelling of a port resolves to the key of its first spelling.
+    real_key = shared_link_module.serial_link_key
+    aliases: dict[str, str] = {}
+    monkeypatch.setattr(
+        shared_link_module,
+        "serial_link_key",
+        lambda spelling: real_key(aliases.get(spelling, spelling)),
+    )
+
     monkeypatch.setattr(serial, "Serial", open_port)
     # pysunspec2 keeps its RTU clients for the life of the process.
     monkeypatch.setattr(mb, "modbus_rtu_clients", {})
@@ -151,7 +194,11 @@ def trunks(monkeypatch, request):
         # The link registry is also process-wide, so each test names its own ports.
         port = f"/dev/tty-{request.node.name}-{name}"
         by_port[port] = _Trunk(units)
-        return SimpleNamespace(port=port, trunk=by_port[port])
+        # A second name for the same port, as a /dev/serial/by-id/ link is.
+        alias = f"{port}-by-id"
+        aliases[alias] = port
+        by_port[alias] = by_port[port]
+        return SimpleNamespace(port=port, alias=alias, trunk=by_port[port])
 
     return attach
 
@@ -255,6 +302,119 @@ async def test_device_configured_while_the_port_is_down_connects_once_it_returns
 
     assert await _rating(second) == 2000
     assert await _rating(first) == 1000
+
+
+async def test_port_whose_flush_fails_with_a_non_os_error_is_reopened(trunks):
+    """A removed adapter on POSIX first fails the input flush with ``termios.error``."""
+    line = trunks("unplug-posix", (1, 2))
+    first, second = (_connect(line.port, unit) for unit in (1, 2))
+    assert [await _rating(first), await _rating(second)] == [1000, 2000]
+
+    line.trunk.replug()
+    ratings = await asyncio.gather(_rating(first), _rating(second))
+
+    assert ratings == [1000, 2000]
+    assert line.trunk.opens == 2
+    assert line.trunk.overlaps == 0
+
+
+async def test_scan_reopens_a_port_that_died_before_the_device_was_configured(trunks):
+    """The scan turns the port's error into text, so the handle itself is checked."""
+    line = trunks("replugged", (1, 2))
+    first = _connect(line.port, 1)
+    assert await _rating(first) == 1000
+
+    line.trunk.replug()
+    second = SunSpecModbusConnector(
+        transport="rtu",
+        serial_port=line.port,
+        baudrate=115200,
+        unit_id=2,
+        timeout=_RESPONSE_TIMEOUT,
+        scan_retries=2,
+        scan_retry_delay=0,
+    )
+
+    assert await _rating(second) == 2000
+    assert await _rating(first) == 1000
+    assert line.trunk.opens == 2
+
+
+def test_one_port_failure_seen_by_several_devices_reopens_the_port_once(trunks):
+    line = trunks("reopen-once", (1, 2, 3))
+    connectors = [_connect(line.port, unit) for unit in (1, 2, 3)]
+    line.trunk.replug()
+    line.trunk.dead_flush_error = lambda: serial.SerialException("device disconnected")
+
+    # Every device fails on the dead handle before any of them reconnects, as
+    # happens when their requests are queued on the link when the port fails.
+    failures = []
+    for connector in connectors:
+        with pytest.raises(serial.SerialException) as failure:
+            connector._target.read(40000, 3)
+        failures.append(failure.value)
+    for connector, failure in zip(connectors, failures, strict=True):
+        connector._reconnect(failure)
+
+    assert line.trunk.opens == 2
+
+
+def test_response_timeout_does_not_reopen_the_port(trunks):
+    line = trunks("timeout-keeps-port", (1, 2))
+    first = _connect(line.port, 1)
+    line.trunk.silent.add(1)
+
+    with pytest.raises(mb.ModbusClientTimeout) as failure:
+        first._target.read(40000, 3)
+    first._reconnect(failure.value)
+
+    assert line.trunk.opens == 1
+
+
+async def test_every_spelling_of_a_port_reaches_one_handle(trunks):
+    line = trunks("spellings", (1, 2))
+    first = _connect(line.port, 1)
+    second = _connect(line.alias, 2)
+
+    ratings = await asyncio.gather(_rating(first), _rating(second))
+
+    assert ratings == [1000, 2000]
+    assert first._target.client is second._target.client
+    assert line.trunk.opens == 1
+    assert line.trunk.overlaps == 0
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"), [("baudrate", 9600), ("parity", mb.PARITY_EVEN)]
+)
+def test_device_whose_port_settings_differ_fails_permanently(trunks, setting, value):
+    line = trunks("mismatch", (1, 2))
+    _connect(line.port, 1)
+    settings = {"baudrate": 115200, "parity": mb.PARITY_NONE, setting: value}
+
+    with pytest.raises(ConnectorConnectionError, match="mismatch") as failure:
+        SunSpecModbusConnector(
+            transport="rtu",
+            serial_port=line.alias,
+            unit_id=2,
+            timeout=_RESPONSE_TIMEOUT,
+            scan_retries=1,
+            scan_retry_delay=0,
+            **settings,
+        )
+
+    assert failure.value.permanent
+
+
+def test_port_that_cannot_be_opened_fails_for_a_retry(trunks):
+    line = trunks("absent-adapter", (1,))
+    line.trunk.unplugged = True
+
+    with pytest.raises(ConnectorConnectionError, match="Serial init error") as failure:
+        _connect(line.port, 1)
+
+    assert not failure.value.permanent
+    assert not serial_link(line.port).locked()
 
 
 async def test_devices_on_different_ports_exchange_at_the_same_time(trunks):

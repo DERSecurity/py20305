@@ -68,17 +68,21 @@ startup, reads, writes and reopening the port. What follows from that:
   wait for at most its response timeout before their next request.
 - **A timeout frees the port.** The request that timed out fails with
   `ConnectorConnectionError` for that device only.
-- **A port that fails is reopened.** When the port itself reports an error (a
-  USB adapter unplugged, for one), requests fail for every device on it, and
-  the next request from any of them reopens the port once it is back. A
-  response timeout or a CRC error does not reopen the port.
+- **A port that fails is reopened.** When the port itself fails (a USB adapter
+  unplugged, for one), requests fail for every device on it, and the next
+  request from any of them reopens the port once it is back. The port is
+  reopened once per failure, not once per device. A response timeout or a CRC
+  error does not reopen the port.
 - **The port has one configuration.** `baudrate`, `parity` and `timeout` belong
   to the port. A second device naming a different `baudrate` or `parity` fails
-  at scan, and the `timeout` of the first device constructed on the port
-  applies to all of them.
+  when it is created, with a `ConnectorConnectionError` marked permanent, and
+  the `timeout` of the first device created on the port applies to all of them.
 - **A port is one port under every name.** On Linux and macOS,
-  `/dev/ttyUSB0` and a `/dev/serial/by-id/` link to it share the lock. On
-  Windows, `COM3`, `com3` and `\\.\COM3` do.
+  `/dev/ttyUSB0` and a `/dev/serial/by-id/` link to it share the lock and the
+  open port. On Windows, `COM3`, `com3` and `\\.\COM3` do. The port is opened
+  under the first name a device gave for it, and a name keeps the port it first
+  resolved to. If an adapter can come back under another device node, configure
+  every device with the same stable name, such as the `/dev/serial/by-id/` link.
 - **Ports are independent.** Devices on different serial ports, and devices on
   Modbus TCP, do not wait for each other.
 
@@ -99,6 +103,11 @@ def read_registers(request: bytes) -> bytes:
     with link:                        # one request and its response
         return exchange(request)
 ```
+
+The lock orders requests; it does not share the open port. Open the port under
+`link.port_name`, the name the SunSpec connector opens it under. On Windows a
+serial port admits one open handle, so a second handle to a port the SunSpec
+connector has open is refused.
 
 The lock is a thread lock, for blocking I/O run with `asyncio.to_thread` or an
 executor. It is not reentrant: hold it around one exchange, not around code

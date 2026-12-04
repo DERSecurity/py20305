@@ -64,9 +64,16 @@ class SharedLink:
     :meth:`acquire` and :meth:`release`.
     """
 
-    def __init__(self, key: str) -> None:
-        """Create the lock for the link named ``key``."""
+    def __init__(self, key: str, port_name: str | None = None) -> None:
+        """Create the lock for the link named ``key``.
+
+        Args:
+            key: The name of the link.
+            port_name: For a serial port, the spelling of the port that every
+                user of the link opens. None for a link that is not a port.
+        """
         self._key = key
+        self._port_name = port_name
         # Guards ``_held`` and ``_waiters``. Held for a few instructions only,
         # never while waiting for the link.
         self._state = threading.Lock()
@@ -80,6 +87,16 @@ class SharedLink:
     def key(self) -> str:
         """Return the name of the link this lock serializes."""
         return self._key
+
+    @property
+    def port_name(self) -> str | None:
+        """Return the spelling of the serial port to open, or None for another link.
+
+        :func:`serial_link` sets it to the first spelling it was given for the
+        port. Every user of the link opens the port under this spelling, so a
+        library that keeps one handle per spelling keeps one handle per port.
+        """
+        return self._port_name
 
     def __repr__(self) -> str:
         return f"SharedLink({self._key!r})"
@@ -101,7 +118,20 @@ class SharedLink:
             gate = threading.Lock()
             gate.acquire()
             self._waiters.append(gate)
-        if gate.acquire(timeout=-1 if timeout is None else max(timeout, 0.0)):
+        try:
+            acquired = gate.acquire(timeout=-1 if timeout is None else max(timeout, 0.0))
+        except BaseException:
+            # The wait was interrupted (KeyboardInterrupt on the main thread).
+            # Leave the queue, and if release() already handed the link to
+            # this waiter, pass it on so the link is not held by nobody.
+            with self._state:
+                handed_over = gate not in self._waiters
+                if not handed_over:
+                    self._waiters.remove(gate)
+            if handed_over:
+                self.release()
+            raise
+        if acquired:
             return True
         with self._state:
             try:
@@ -162,6 +192,8 @@ class SharedLink:
 
 
 _LINKS: dict[str, SharedLink] = {}
+#: The key each serial port spelling resolved to the first time it was asked for.
+_KEY_OF_SPELLING: dict[str, str] = {}
 _LINKS_GUARD = threading.Lock()
 
 
@@ -200,6 +232,20 @@ def serial_link(serial_port: str) -> SharedLink:
     """Return the process-wide :class:`SharedLink` of a serial port.
 
     Hold it around every request and response on the port, and around opening
-    and closing the port.
+    and closing the port. Open the port under the link's
+    :attr:`~SharedLink.port_name`, not under ``serial_port``, so that every
+    spelling of the port reaches one handle.
+
+    A spelling is resolved to its key once, the first time it is asked for.
+    If a ``/dev/serial/by-id/`` link later points at another device node, the
+    spelling keeps its first link, as a library that keeps one handle per
+    spelling keeps its first handle.
     """
-    return shared_link(serial_link_key(serial_port))
+    with _LINKS_GUARD:
+        key = _KEY_OF_SPELLING.get(serial_port)
+        if key is None:
+            key = _KEY_OF_SPELLING[serial_port] = serial_link_key(serial_port)
+        link = _LINKS.get(key)
+        if link is None:
+            link = _LINKS[key] = SharedLink(key, port_name=serial_port)
+        return link
