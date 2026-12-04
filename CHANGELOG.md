@@ -8,6 +8,160 @@ bumps the major version, and the release note below says so explicitly.
 
 Nothing yet.
 
+## [1.2.0] - 2026-12-04
+
+### Added
+
+- **The notification listener can send `Retry-After` when the host does not take a notification (#132).** `NotificationServer(forward_retry_after=...)` takes a whole number of seconds. When `forward` raises, the listener's 503 then carries `Retry-After: <seconds>` (RFC 9110 §10.2.3), so a server that honors the header knows when to deliver the notification again. A value that is not a positive whole number is refused when the listener is built. Without it, the 503 carries no `Retry-After`, as before.
+
+  **One client process can fetch the DERPrograms that several processes share, and feed them to the others (#132).** A host application that runs several client processes for one certificate and splits the EndDevices between them used to have each process fetch, poll and subscribe to the DERPrograms of its own EndDevices, so a program serving EndDevices in several processes was read once per process. `CsipClient(assignments=[...])` builds a process that walks no EndDevice: it reads the FunctionSetAssignments it is given by href (or the DeviceCapability's DERProgramListLink), the DERProgramLists they name, and each DERProgram once, with its DERControlList, DefaultDERControl and DERCurveList; polls them; subscribes to them when it has a subscription manager; applies and answers no control; and awaits `on_programs_read` with the assignments it has just read. `set_assignments()` changes the set at run time without a rediscovery, reading only what is new. `CsipClient(program_source=...)` builds a process that walks its EndDevices and FunctionSetAssignments as before but takes the DERPrograms, with their controls, from a `ProgramSource` (`programs_for(assignment_href)`) instead of the server; it subscribes to none of them, does not act on notifications about them, and runs its event processing on them as on programs it fetched. A client built with `assignments` is a `ProgramSource`, and `program_record()` and `program_from_record()` convert a program's state to and from JSON types for a host that passes programs between processes. Both options are off by default. See "Fetch shared programs once" in the guide "Running one client in several processes".
+
+- **The SunSpec connector applies the voltage and frequency ride-through curves (#135).**
+  `opModLVRTMustTrip`, `opModLVRTMayTrip`, `opModLVRTMomentaryCessation`, the three
+  HVRT curves, and the LFRT and HFRT must-trip and may-trip curves are written to
+  SunSpec models 707 to 710 instead of being answered "not supported". The curves
+  of one model share a curve set, so they are staged and adopted together, and then
+  the function is enabled. A curve no control sets keeps the device's own points.
+  The device's own curves and enable state come back when the controls end; that
+  record is kept in memory, so a restart during an active ride-through control
+  records the curves then in force as the device's own. A
+  device without the trip model, without a writable curve set, or without the curve
+  a control sets still answers "not supported" (status 251). A point that does not
+  fit its register, or a curve with more points than the device holds, is refused
+  before anything is written (status 253). The model 702 `CtrlModes` trip bits are
+  now reported as the matching ride-through bits of `modesSupported` and
+  `modesEnabled`, for the curves the device implements in a writable curve set.
+
+- **The SunSpec connector applies the IEEE 2030.5-2023 var, VA and delta controls (#136).**
+  `opModTargetVar` is written to model 704 `VarSet` in the `VARS` mode. `opModDeltaW`
+  and `opModDeltaVar` add the delta to the model 701 `W` or `Var` reading taken when the
+  control starts and write the sum as an absolute setpoint; the same delta applied again
+  does not add it twice, and `bidirectional` 2 (SHALL NOT) stops the setpoint at zero.
+  Withdrawing one of the controls that share a model 704 setpoint while another still holds
+  it writes the remaining control's setpoint again instead of lowering the enable (the
+  record of which controls hold a setpoint is in memory, so after a restart or handover it
+  covers only the controls applied since), and
+  `opModTargetW` now writes its setpoint before raising the enable.
+  `opModMaxLimPctWAbsorb` is a percent of the device's own `WChaRteMax` (setMaxChargeRateW)
+  from before the first charge limit, held to `WChaRteMaxRtg`, and shares model 702
+  `WChaRteMax` with the other charge limits, the lowest applying. `opModMaxLimVarInject`,
+  `opModMaxLimVarAbsorb`, `opModMaxLimPctVarInject`, `opModMaxLimPctVarAbsorb`,
+  `opModMaxLimPctVAInject` and `opModMaxLimPctVAAbsorb` lower the model 702 `VarMaxInj`,
+  `VarMaxAbs`, `VAMax` and `VAChaRteMax` settings while in force: two limits on one setting
+  hold the lower, nothing goes above the device's own value or the rating, and the device's
+  own value is written back when the last limit clears. That record is kept in memory, so
+  after a restart during such a limit the clear leaves the setting as it is. A percent var
+  limit of `%statVarAvail` is declined, since a fixed setting cannot follow it. Fixed active
+  and reactive power now also report the target and delta bits of `modesSupported` and
+  `modesEnabled` on a device with model 704's absolute setpoint, and the DERControlType2
+  limits are offered only for the settings the device implements with a non-zero rating.
+  `opModFreqWatt`, `opModWattPF`, `opModTargetV`, `opModFixedV` and the grid-connect and
+  island permits stay unsupported, because no SunSpec DER model expresses them.
+
+- **The OpenSSF Scorecard checks now run on `main` and the score is public (#138).** A workflow
+  scores the repository's security practices after each push to `main` and weekly, publishes the
+  result to <https://scorecard.dev/viewer/?uri=github.com/DERSecurity/py20305>, and reports the
+  findings as code scanning alerts. The README shows the score as a badge, beside the project's
+  OpenSSF Best Practices badge (<https://www.bestpractices.dev/projects/17412>).
+
+- **The parsers that read data from a server or the local network are fuzzed with ClusterFuzzLite
+  (#139).** Atheris targets in `fuzz/` cover XML deserialization of IEEE 2030.5 resources, the
+  notification listener's body handling, schema validation of received XML, and DNS-SD discovery
+  replies and queries. The `fuzz` workflow runs them for ten minutes on pushes to `main` that
+  change the package, and on demand, and builds them without running them on pull requests that
+  change the targets or their build. The build image is pinned by digest and kept current by
+  Dependabot. CI also measures branch coverage. `docs/testing.md` explains how to run a target
+  locally in Docker.
+
+- **`py20305.connectors.shared_link` gives a connector the per-port lock the SunSpec connector uses (#145).** `serial_link(serial_port)` returns the one `SharedLink` a process has for that port: a fair, first-in-first-out thread lock, used as a context manager around one request and response, with `acquire(timeout)`, `release()` and `guard(callable)`, and with `port_name`, the name to open the port under (the first name given for it). A connector outside this package that drives devices on a serial port the SunSpec connector also uses must take its lock from here, because a lock of its own would not order its requests against the SunSpec connector's. `shared_link(key)` is the same registry for a link that is not a serial port.
+
+### Changed
+
+- **The management API routes now carry their own summaries and plain descriptions (#140).** Every route of the client router has a written summary in place of one generated from its function name, and each description says what the call does and returns. Descriptions no longer refer to a particular console's buttons or banners, design notes moved into code comments, and the conformance-test routes say which test they serve. Routes, parameters and responses are unchanged.
+
+- **A serial SunSpec device's `endpoint_id` now includes its unit ID (#145).** It was `rtu:<serial_port>`, the same for every device on a port, so device telemetry records, diagnostics entries and the meter-role hint merged the devices on one RS-485 trunk. It is now `rtu:<serial_port>#<unit_id>`, for example `rtu:/dev/ttyUSB0#2`. A consumer that matches the `endpoint` of device telemetry records against the old form must be updated. Modbus TCP endpoints are unchanged (`host:port`).
+
+- **CI tests Python 3.15, the version the published image runs (#147).** The Linux test matrix is 3.11, 3.12, 3.13 and 3.15, with 3.12 on Windows and macOS, and the package classifiers list 3.15.
+
+### Fixed
+
+- **A status=1 notification for a subscription the client does not hold no longer stops it from subscribing to the resource (#131).** A server may answer the client's own DELETE of a subscription with a status=1 notification, and one that hands a subscription number out again may send one naming a URI the client holds for another resource. The client took either as a server cancellation and skipped the resource in auto-subscribe until the next reconnect. It now ignores a status=1 notification whose `subscriptionURI` is not an active subscription of its own to the notified resource. The URIs are compared by path and query, so a server that names the subscription by an absolute URI where its `Location` gave a path, or the other way round, still has its cancellation honored as before.
+
+- **A DERProgram poll that runs during or after an incomplete rediscovery no longer cancels events the server still serves (#133).** The poll could run while a rediscovery was rebuilding the discovered state, or after one failed partway, prune a program the walk had not reached, and cancel its events, so an acknowledged event got no further Response. A DERProgram refresh now waits for a running rediscovery to finish rebuilding the state, and a rediscovery waits for a refresh already running before it clears the state. After a failed rediscovery, the poll refreshes only the controls of the programs it already knows and leaves program removal to the next rediscovery that completes. A failed rediscovery is now retried on its own, after 30 seconds and then at doubling intervals up to 10 minutes, so a single failed pass no longer leaves the state partial until a notification or a reconnect. A rediscovery that completes after failed passes compares against the programs held before the first failure, so a program removed meanwhile still has its events cancelled.
+
+- **A mode no event or default governs reverts to the device's own setting, and a
+  value removed from a DefaultDERControl stops at once (#137).** When an event ends
+  and no DefaultDERControl names a mode it set, the mode is withdrawn, connect and
+  energize included, so a device an event disconnected no longer stays
+  disconnected (IEEE 2030.5-2023 §10.10.4.2.1; CSIP §4.4.2). A value the server
+  removes from a DefaultDERControl falls to the next program's default that names
+  it, or is withdrawn, and the removal is answered with status 6 when the
+  default's responseRequired asks for it. After a server status=1 cancellation, a
+  re-established subscription or a short loss of contact, the client reads the
+  affected subscribed resources at once rather than at the next scheduled poll
+  (IEEE 2030.5-2023 §8.9.3.4 f and g).
+
+- **`from_xml` raises `XmlParseError` for text between child elements (#139).** xsdata raises
+  `TypeError` for well-formed XML with stray text after a child element in a type that has a
+  wildcard, such as `<Time><currentTime>1</currentTime>x</Time>`. `from_xml` wrapped only
+  `ValueError`, so a server could make `HttpClient.get` raise a bare `TypeError` instead of
+  `Sep2PayloadError`. The fuzzer found it.
+
+- **SunSpec devices that share a serial port no longer interleave their Modbus requests (#145).** Two or more `transport: rtu` devices with the same `serial_port` and different `unit_id`s were serialized per device only, while pysunspec2 keeps one serial client per port, so requests from different devices overlapped on the RS-485 trunk and nearly every read failed with a CRC error or a response timeout. Every device on a port now shares one lock per port, held for a single request and response and covering the scan at construction, reads, writes and reopening the port. Waiters take the port in the order they asked, so a device that does not answer costs the others one response timeout per request and cannot starve them. Each serial device runs its requests on a worker thread of its own, so devices waiting for a busy port do not hold the threads of the event loop's default executor, which host name lookups and other blocking work also use. A serial port that fails (an adapter unplugged, for one) is now closed and reopened on the next request, including during the scan of a device created after the failure; before, the connector's reconnect did nothing for a serial device, and the port stayed dead until the process restarted. The connector decides that the port failed by asking the open handle for its input count, not from the error a request raised, because on Linux an unplugged adapter first fails with `termios.error`, which is not an `OSError`. The port is reopened once per failure, however many devices saw it. A response timeout or a CRC error does not reopen the port. Port names are compared after resolving symbolic links on POSIX, and without case or the `\\.\` prefix on Windows, and every name for a port reaches one open handle, opened under the first name given. A name looked up before its adapter is plugged in is resolved again once the adapter appears. A device whose `baudrate` or `parity` differs from the port's now fails at creation with a permanent `ConnectorConnectionError`, instead of a pysunspec2 error that the registry retried on every access. A port that cannot be opened at creation raises a `ConnectorConnectionError` that is retried. Modbus TCP devices are unchanged: each has its own connection, so unit IDs behind one Modbus TCP gateway are still sent concurrently and the gateway orders them. Not exercised against RS-485 hardware; the tests run pysunspec2 against a simulated half-duplex trunk.
+
+- **Follow-ups to the shared-program, status=1 and management API changes (#147).** `set_assignments()` no longer makes `acts_for_resource()` return True for every href while it reads the new assignments: it took the rediscovery lock, so a host that routes notifications by `acts_for_resource()` saw the process claim resources of the assignments it was dropping. Status 2, 3 and 4 notifications now end the subscription the client holds when the server names it by an absolute URI where its `Location` gave a path, or the other way round, as status 1 already did. A program that is gone after a rediscovery also drops the last DefaultDERControl read for it, so a program served again later under the same href does not fall back to the old one when its default cannot be read. The management API's `POST /logevents` and `POST /certtype` read a JSON body sent with `Content-Type: application/json; charset=utf-8` instead of ignoring it, and `POST /certtype` without both `cert_path` and `key_path` answers with an error instead of `{"status": "ok"}`.
+
+  **Clearing a SunSpec charge or discharge rate limit restores the installation's setting instead of the nameplate rating (#147).** `WChaRteMax` and `WDisChaRteMax` are the device's `setMaxChargeRateW` and `setMaxDischargeRateW`, settings the installer makes (IEEE 2030.5-2023 10.10.4.4.3), and CSIP 4.4.2 returns a DER with no control in force to the setting the interconnection specifies. When the last opModMaxLimWAbsorb, opModMaxLimPctWAbsorb or CSIP-AUS opModLoadLimW clears, `WChaRteMax` now goes back to its value from before the first limit, and when opModMaxLimWInject clears, so does `WDisChaRteMax`. Both used to be set to their ratings, which raised a device the installer had set below nameplate to its full rate. A clear with no limit in force writes nothing, so an event end that clears modes the event never set leaves both settings alone. The value is held in memory: after a restart during an event, the clear leaves the setting as it is, unless it reads 0 W, an ended 0 W limit that would stop the battery, which the clear sets to the rating.
+
+- **`validate_xml` reports a name with an undeclared namespace prefix as a parse error
+  instead of raising `ValueError` (#148).** libxml2 treats an unresolved name such as `<a:b>`
+  or `<:>` as a non-fatal namespace error, and lxml returned the tree when a namespace warning,
+  such as a relative namespace URI, followed it in the same body. `validate_xml` then raised
+  `ValueError` rather than returning its errors, and `ServerProfile.borrowed_in` raised
+  `ValueError` rather than `lxml.etree.XMLSyntaxError`. Both now treat such a body as malformed
+  XML. The fuzzer found it.
+
+### Security
+
+- **Two XML parses no longer expand entities, and two log lines escape line breaks in peer values
+  (#138).** `validate_notification` and `schema_editions.borrowed_items` parsed their input
+  with lxml's default parser, which expands entities declared in the document. Both now use the
+  parser every other inbound parse uses, with entity resolution and network access off, so a
+  DOCTYPE cannot add elements the checks then act on. `diagnostics.report` and the notification
+  listener's `xsi:type` debug line escape CR and LF before logging, so a value from a server or a
+  request cannot forge log entries through those two lines. With `exc_info`, `report` logs the
+  traceback, including chained exceptions, escaped on the same line as the message, because an
+  exception message can carry a server's response body; the record no longer sets `exc_info`.
+  The diagnostics store keeps the original message.
+
+- **Every log record from the package's own loggers is now one line, with CR and LF escaped
+  (#141).** Many log lines carry values a peer controls: an href, a server's response body, an
+  exception message, an mDNS instance name. A CR or LF in such a value used to start a new line
+  in the log, so a server or a device on the network could forge log entries. Each `py20305.*`
+  logger now escapes CR as `\r` and LF as `\n` in the final message, after `%`-interpolation. A
+  traceback from `exc_info` or `logger.exception`, chained exceptions included, and a stack from
+  `stack_info` are appended to the message on the same line and escaped with it. Records keep
+  their logger name, level and caller, so per-logger configuration is unaffected, and nothing is
+  formatted for a level that is disabled. The package sets no logger class or record factory and
+  installs no handler or formatter: it adds a filter to its own loggers only. A handler that read
+  `record.exc_info`, `record.stack_info` or `record.args` from these loggers now finds them empty;
+  the traceback, stack and arguments are in the message text. Loggers of other libraries, such as
+  aiohttp's, are not changed.
+
+- **The container image, the release build and CI now install only pinned, hash-checked dependencies (#142).**
+  The image's dependencies are the versions `uv.lock` pins, the ones CI tests
+  against, and pip checks each file against the hash recorded in the lock, so a
+  rebuild of the same release installs the same versions rather than whatever was
+  newest that day. The base images are pinned by digest, the GitHub Actions the
+  workflows use are pinned to full commit hashes, and the sdist and wheel are
+  built with the setuptools version the lock pins instead of one downloaded at
+  build time. `pip install py20305` is unchanged: it still resolves the ranges in
+  `pyproject.toml`. Building from source now requires setuptools 77 or later,
+  the first release that reads the `license = "Apache-2.0"` expression the
+  package metadata uses; the previous floor of 68 could not build it.
+
+- **The `--discover` listing escapes CR and LF in what a DNS-SD answer supplies (#147).** The instance name, DeviceCapability URL, transport, level and function-set path come from mDNS records any host on the segment can publish, and were printed as received, so a crafted record could add lines to the listing an operator reads to choose a server.
+
 ## [1.1.0] - 2026-11-30
 
 ### Added
