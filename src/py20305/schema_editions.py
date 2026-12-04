@@ -33,9 +33,10 @@ from typing import NamedTuple
 
 from lxml import etree
 
+from py20305._xml_parse import parse_untrusted
+
 SCHEMA_DIR = Path(__file__).parent / "schemas"
 _XS = "{http://www.w3.org/2001/XMLSchema}"
-_SAFE_PARSER = etree.XMLParser(resolve_entities=False, no_network=True)
 _SEP_NS = "urn:ieee:std:2030.5:ns"
 
 
@@ -179,9 +180,13 @@ def borrowed_items(xml: bytes) -> list[Item]:
     Each is a (parent type, element name or ``@attribute``). Elements in other
     namespaces, which belong to an extension, are ignored, and so is anything the
     2023 schema does not know: schema validation reports those.
+
+    Raises:
+        lxml.etree.XMLSyntaxError: ``xml`` is not well-formed, or a name in it has an
+            undeclared namespace prefix.
     """
     new = _schema(2023)
-    root = etree.fromstring(xml, parser=_SAFE_PARSER)
+    root = parse_untrusted(xml)
     local = etree.QName(root).localname
     type_id = new.roots.get(local)
     found: list[Item] = []

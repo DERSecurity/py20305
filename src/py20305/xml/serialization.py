@@ -9,6 +9,8 @@ from typing import Any, TypeVar
 from lxml import etree
 from xsdata_pydantic.bindings import XmlContext, XmlParser, XmlSerializer
 
+from py20305._xml_parse import parse_untrusted
+
 # The parser types an extension element (the CSIP-AUS limits in a
 # DERControlBase) only when its class is already imported, and leaves it a
 # generic element otherwise. Importing the models here makes that independent
@@ -348,7 +350,7 @@ def validate_xml(
     as before layered validation existed.
     """
     try:
-        doc = etree.fromstring(xml, parser=_SAFE_PARSER)
+        doc = parse_untrusted(xml)
     except etree.XMLSyntaxError as e:
         return [f"XML parse error: {e}"]
     if schema_path is not None:
