@@ -212,7 +212,8 @@ One `DeviceRecord` per read and per write through a connector:
   opted out when its devices fall back to their default or are cleared. Both
   are uppercase hex, the form the `mRID` element takes on the wire.
 - `protocol` and `endpoint` come from the connector's `telemetry_protocol` and
-  `endpoint_id`.
+  `endpoint_id`. The SunSpec connector's endpoint is `host:port` for Modbus TCP
+  and `rtu:<serial_port>#<unit_id>` for a serial device.
 
 A read that returned nothing is not reported. A device with no connector, or
 with none of an event's modes implemented, gets no write record.

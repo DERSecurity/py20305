@@ -306,9 +306,41 @@ class TestRegistry:
         # two lookups must not split one pysunspec2 client across two links.
         keys = iter(["serial:/dev/ttyUSB0", "serial:/dev/ttyUSB1"])
         monkeypatch.setattr(shared_link_module, "serial_link_key", lambda _: next(keys))
+        monkeypatch.setattr(shared_link_module, "_spelling_is_resolved", lambda _: True)
         spelling = "/dev/serial/by-id/registry-moves-if00-port0"
 
         assert serial_link(spelling) is serial_link(spelling)
+
+    def test_spelling_of_a_missing_port_is_resolved_again_once_it_appears(self, monkeypatch):
+        # A by-id link looked up before its adapter is plugged in resolves to
+        # itself. Once the adapter appears, it must share its device node's link.
+        present = False
+        monkeypatch.setattr(shared_link_module, "_spelling_is_resolved", lambda _: present)
+        monkeypatch.setattr(
+            shared_link_module,
+            "serial_link_key",
+            lambda spelling: "serial:/dev/ttyUSB0" if present else f"serial:{spelling}",
+        )
+        by_id = "/dev/serial/by-id/registry-late-if00-port0"
+        before = serial_link(by_id)
+
+        present = True
+
+        assert serial_link(by_id) is serial_link("/dev/ttyUSB0")
+        assert serial_link(by_id) is not before
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="serial ports are not symbolic links on Windows"
+    )
+    def test_posix_link_created_after_its_first_lookup_shares_the_port_link(self, tmp_path):
+        port = tmp_path / "ttyUSB0"
+        by_id = tmp_path / "usb-adapter-if00-port0"
+        serial_link(str(by_id))  # the adapter is not plugged in yet
+
+        port.touch()
+        by_id.symlink_to(port)
+
+        assert serial_link(str(by_id)) is serial_link(str(port))
 
     def test_link_opens_the_port_under_its_first_spelling(self, monkeypatch):
         monkeypatch.setattr(

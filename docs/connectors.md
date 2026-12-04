@@ -81,10 +81,20 @@ startup, reads, writes and reopening the port. What follows from that:
   `/dev/ttyUSB0` and a `/dev/serial/by-id/` link to it share the lock and the
   open port. On Windows, `COM3`, `com3` and `\\.\COM3` do. The port is opened
   under the first name a device gave for it, and a name keeps the port it first
-  resolved to. If an adapter can come back under another device node, configure
-  every device with the same stable name, such as the `/dev/serial/by-id/` link.
+  resolved to while the adapter was present. A name configured before its
+  adapter is plugged in joins the port's lock once the adapter appears. If an
+  adapter can come back under another device node, configure every device with
+  the same stable name, such as the `/dev/serial/by-id/` link.
 - **Ports are independent.** Devices on different serial ports, and devices on
   Modbus TCP, do not wait for each other.
+- **Each device waits on a thread of its own.** A serial device runs its
+  requests on its own worker thread, not in the event loop's default executor,
+  so a busy trunk does not delay other work that uses that executor, such as
+  the host name lookups for the utility server. The thread starts on the
+  device's first request.
+- **Each device has its own endpoint.** A serial device's `endpoint_id` is
+  `rtu:<serial_port>#<unit_id>`, so device telemetry and diagnostics name the
+  device, not only the port.
 
 A Modbus TCP device has its own connection, so several unit IDs behind one
 Modbus TCP gateway (the same `host` and `port`) are sent to the gateway

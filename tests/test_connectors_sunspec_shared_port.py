@@ -17,6 +17,7 @@ import asyncio
 import struct
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -418,6 +419,40 @@ def test_port_that_cannot_be_opened_fails_for_a_retry(trunks):
 
     assert not failure.value.permanent
     assert not serial_link(line.port).locked()
+
+
+async def test_device_waiting_for_the_port_holds_no_default_executor_thread(trunks):
+    """A busy trunk must not delay other work that runs in the default executor."""
+    line = trunks("default-pool", (1,))
+    connector = _connect(line.port, 1)
+    loop = asyncio.get_running_loop()
+    default_pool = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(default_pool)
+    link = serial_link(line.port)
+
+    link.acquire()  # another device's exchange is in progress
+    try:
+        reading = asyncio.ensure_future(_rating(connector))
+        for _ in range(500):
+            if link.waiting():
+                break
+            await asyncio.sleep(0.01)
+        assert link.waiting() == 1
+
+        # The one default thread is free while the device waits for the port.
+        assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), 5) == "free"
+    finally:
+        link.release()
+
+    assert await asyncio.wait_for(reading, 5) == 1000
+
+
+async def test_each_device_on_a_port_reports_its_own_endpoint(trunks):
+    line = trunks("endpoints", (1, 2))
+    first, second = (_connect(line.port, unit) for unit in (1, 2))
+
+    assert first.endpoint_id == f"rtu:{line.port}#1"
+    assert second.endpoint_id == f"rtu:{line.port}#2"
 
 
 async def test_devices_on_different_ports_exchange_at_the_same_time(trunks):

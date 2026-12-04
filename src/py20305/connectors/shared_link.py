@@ -192,7 +192,8 @@ class SharedLink:
 
 
 _LINKS: dict[str, SharedLink] = {}
-#: The key each serial port spelling resolved to the first time it was asked for.
+#: The key each serial port spelling resolved to the first time it was asked for
+#: while the port existed.
 _KEY_OF_SPELLING: dict[str, str] = {}
 _LINKS_GUARD = threading.Lock()
 
@@ -228,6 +229,20 @@ def serial_link_key(serial_port: str) -> str:
     return f"serial:{os.path.realpath(name)}"
 
 
+def _spelling_is_resolved(serial_port: str) -> bool:
+    """Return whether ``serial_port`` resolves to its final key now.
+
+    A POSIX path that does not exist yet, such as a ``/dev/serial/by-id/`` link
+    whose adapter is not plugged in, cannot be followed to its device node, so
+    its key is provisional. A Windows name or a pyserial URL does not depend on
+    the port being present.
+    """
+    name = serial_port.strip()
+    if "://" in name or os.name == "nt":
+        return True
+    return os.path.exists(name)
+
+
 def serial_link(serial_port: str) -> SharedLink:
     """Return the process-wide :class:`SharedLink` of a serial port.
 
@@ -236,15 +251,20 @@ def serial_link(serial_port: str) -> SharedLink:
     :attr:`~SharedLink.port_name`, not under ``serial_port``, so that every
     spelling of the port reaches one handle.
 
-    A spelling is resolved to its key once, the first time it is asked for.
-    If a ``/dev/serial/by-id/`` link later points at another device node, the
-    spelling keeps its first link, as a library that keeps one handle per
-    spelling keeps its first handle.
+    A spelling is resolved to its key once, the first time it is asked for
+    while the port exists. If a ``/dev/serial/by-id/`` link later points at
+    another device node, the spelling keeps its first link, as a library that
+    keeps one handle per spelling keeps its first handle. A spelling asked for
+    while the port is missing is resolved again on the next call, so once the
+    adapter appears it shares the link of the device node it names. Opening a
+    port that is missing fails, so no handle is left on the provisional link.
     """
     with _LINKS_GUARD:
         key = _KEY_OF_SPELLING.get(serial_port)
         if key is None:
-            key = _KEY_OF_SPELLING[serial_port] = serial_link_key(serial_port)
+            key = serial_link_key(serial_port)
+            if _spelling_is_resolved(serial_port):
+                _KEY_OF_SPELLING[serial_port] = key
         link = _LINKS.get(key)
         if link is None:
             link = _LINKS[key] = SharedLink(key, port_name=serial_port)
