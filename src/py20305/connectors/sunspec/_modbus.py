@@ -472,6 +472,17 @@ def _require_watts(watts: object, label: str) -> float:
     return value
 
 
+def _zero_left_by_a_restart(point: Any, baseline: float | None) -> bool:
+    """Return whether a rate setting reads 0 W with no value of its own captured.
+
+    A clear with no limit in force leaves the setting alone, except this case:
+    a 0 W setting with nothing captured is a 0 W limit that a restart during
+    its event left behind, and keeping it would stop the device charging or
+    discharging for good.
+    """
+    return baseline is None and _finite(point.cvalue) == 0
+
+
 def _require_uint16_watts(watts: float, w_sf: int, label: str) -> float:
     """Return *watts*, or raise if it will not encode into the register.
 
@@ -1826,8 +1837,8 @@ class SunSpecModbusConnector:
         A device that does not declare charge-rate limiting declines the
         control: model 704 has no charge-direction limit to fall back on, unlike
         the generation side. Clearing hands the register to opModMaxLimWAbsorb
-        if it is still active, and otherwise sets it to WChaRteMaxRtg -- see
-        ``_set_charge_limit``.
+        if it is still active, and otherwise sets it back to the device's own
+        value -- see ``_set_charge_limit``.
         """
         enabled = params.get("load_lim_mode_enable", 0) == 1
         watts = params.get("load_lim_w")
@@ -1869,12 +1880,17 @@ class SunSpecModbusConnector:
         value must not stay in force -- a 0 W limit would leave a battery
         unable to charge.
 
-        With nothing captured, as after a restart during an event, the clear
-        writes WChaRteMaxRtg: the device's own value is unknown, and the
-        rating at least ends the event's limit. A value captured when a
-        restarted process applies the event again is the event's own limit,
-        since nothing is persisted across a restart. A device that does not
-        declare charge-rate limiting is never written to.
+        A clear with no limit of this process in force writes nothing. Every
+        event end clears every mode, including modes the event never set, and
+        writing the rating then would raise a device the installer set below
+        nameplate. Nothing is persisted across a restart, so a limit left on the
+        device by a restart during an event stays until a later limit on this
+        setting clears, and a restarted process that applies the event again
+        captures the event's own limit as the device's value. The one exception
+        is a register at 0 W with nothing captured: that is an ended 0 W limit,
+        which would leave a battery unable to charge, so the clear writes
+        WChaRteMaxRtg. A device that does not declare charge-rate limiting is
+        never written to.
 
         The value written is held to WChaRteMaxRtg. A limit above what the
         device can charge at is a valid request that simply does not bind, as
@@ -1895,6 +1911,12 @@ class SunSpecModbusConnector:
             if model_702 is None:
                 model_702 = self._get_model(702)
             if not _rate_setting_is_supported(model_702, "abs", model_702.WChaRteMax):
+                return
+            if none_before and not active and not _zero_left_by_a_restart(
+                model_702.WChaRteMax, self._charge_baseline
+            ):
+                # No limit of this process is in force, so the register holds
+                # the device's own value already: leave it as it is.
                 return
             if none_before and active:
                 self._charge_baseline = self._own_charge_rate(model_702, idle=True)
@@ -1953,9 +1975,9 @@ class SunSpecModbusConnector:
 
         These are settings registers with no enable bit. Clearing the absorb
         limit goes through ``_set_charge_limit``, which shares ``WChaRteMax``
-        with CSIP-AUS opModLoadLimW and sets it to WChaRteMaxRtg when the last
-        charge limit clears. Clearing the inject limit sets ``WDisChaRteMax`` to
-        WDisChaRteMaxRtg, see ``_clear_discharge_limit``.
+        with CSIP-AUS opModLoadLimW and sets it back to the device's own value
+        when the last charge limit clears. Clearing the inject limit does the
+        same for ``WDisChaRteMax``, see ``_clear_discharge_limit``.
         """
         if slot not in _P_LIM_W_CONTROLS:
             msg = f"_update_p_lim_w_sync expects 'inj' or 'abs', got {slot!r}"
@@ -2060,18 +2082,25 @@ class SunSpecModbusConnector:
         is a default with no discharge-rate limit, so an ended event's value
         must not stay in force.
 
-        With nothing captured, as after a restart during an event, the clear
-        writes WDisChaRteMaxRtg: the device's own value is unknown, and the
-        rating at least ends the event's limit. A device that does not declare
-        discharge-rate limiting is never written to. The captured value is
-        kept until a clear goes through, so a failed write is repeated by the
-        next clear.
+        With nothing captured, no inject limit of this process is in force and
+        the clear writes nothing, so an event end that clears a mode the event
+        never set does not raise the device to its rating. A limit left on the
+        device by a restart during an event stays until a later inject limit
+        clears, except a register at 0 W, an ended 0 W limit that would stop
+        the device discharging, which the clear sets to WDisChaRteMaxRtg. A
+        device that does not declare discharge-rate limiting is never written
+        to. The captured value is kept until a clear goes through, so a failed
+        write is repeated by the next clear.
         """
         model_702 = self._get_model(702)
         if not _rate_setting_is_supported(model_702, "inj", model_702.WDisChaRteMax):
             return
-        rating = model_702.WDisChaRteMaxRtg.cvalue
         own = self._discharge_baseline
+        if own is None and not _zero_left_by_a_restart(model_702.WDisChaRteMax, None):
+            # No inject limit of this process is in force, so the register holds
+            # the device's own value already: leave it as it is.
+            return
+        rating = model_702.WDisChaRteMaxRtg.cvalue
         target = min(own, rating) if own is not None else rating
         # Unreachable while the rating is a uint16 at W_SF, as the support test
         # leaves it; kept so an unencodable value is still refused typed.

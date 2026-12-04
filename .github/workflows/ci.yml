@@ -40,12 +40,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The floor and the ceiling of the supported range on Linux, with 3.13,
-        # plus one Windows and one macOS run on 3.12: the TLS and file-path code
-        # is where the platforms actually differ, and it is exercised on every
-        # job. The ceiling is the Python the published image runs.
+        # The floor and the ceiling of the supported range on Linux, with 3.12
+        # and 3.13, plus one Windows and one macOS run on 3.12: the TLS and
+        # file-path code is where the platforms actually differ, and it is
+        # exercised on every job. The ceiling is the Python the published image
+        # runs. Linux 3.12 stays because the main branch ruleset requires
+        # "test (ubuntu-latest, 3.12)".
         os: [ubuntu-latest]
-        python-version: ["3.11", "3.13", "3.15"]
+        python-version: ["3.11", "3.12", "3.13", "3.15"]
         include:
           - os: windows-latest
             python-version: "3.12"

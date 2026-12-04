@@ -56,8 +56,8 @@ python scripts/build_changelog.py --check
 mkdocs serve
 ```
 
-CI runs all of these on Python 3.11, 3.13 and 3.15 on Linux, plus a Windows and a
-macOS job on 3.12. It also builds the package and checks the XSDs are inside the wheel.
+CI runs all of these on Python 3.11, 3.12, 3.13 and 3.15 on Linux, plus a Windows
+and a macOS job on 3.12. It also builds the package and checks the XSDs are inside the wheel.
 
 ## What a good change looks like
 
