@@ -183,7 +183,7 @@ def borrowed_items(xml: bytes) -> list[Item]:
 
     Raises:
         lxml.etree.XMLSyntaxError: ``xml`` is not well-formed, or a name in it has an
-            undeclared namespace prefix.
+            undeclared namespace prefix or a namespace that is not a valid URI.
     """
     new = _schema(2023)
     root = parse_untrusted(xml)

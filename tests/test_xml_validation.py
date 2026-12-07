@@ -185,6 +185,33 @@ def test_a_name_with_an_unresolved_namespace_prefix_is_a_parse_error(body: bytes
     assert "undeclared namespace prefix" in errors[0]
 
 
+# Each body declares a namespace URI with a brace, which libxml2 logs as a namespace
+# error, before a relative namespace URI, which it logs as a warning. lxml returns the
+# tree, and reports a tag such as ``{urn:x}}a`` that ``lxml.etree.QName`` rejects.
+INVALID_NAMESPACE_URIS = {
+    # The two fuzz_schema_validation crash inputs, minimized.
+    "brace at the end of the default namespace": (
+        b'<DeviceCapability xmlns="urn:ieee:std:2030.5:n}"><y xmlns="1"/></DeviceCapability>'
+    ),
+    "brace at the start of the default namespace": (
+        b'<DeviceCapability xmlns="}rn:ieee:std:2030.5:ns"><y xmlns="1"/></DeviceCapability>'
+    ),
+    "brace in an attribute's namespace": (
+        f'<DeviceCapability xmlns="{SEP}" xmlns:p="urn:}}" p:href="/dcap">'
+        '<c xmlns="1"/></DeviceCapability>'
+    ).encode(),
+}
+
+
+@pytest.mark.parametrize("body", INVALID_NAMESPACE_URIS.values(), ids=INVALID_NAMESPACE_URIS.keys())
+def test_a_namespace_uri_with_a_brace_is_a_parse_error(body: bytes) -> None:
+    errors = validate_xml(body)
+
+    assert len(errors) == 1
+    assert errors[0].startswith("XML parse error: ")
+    assert "invalid namespace URI" in errors[0]
+
+
 def test_a_relative_namespace_uri_alone_is_not_a_parse_error() -> None:
     """libxml2 only warns about a relative namespace URI; the element is checked as usual."""
     body = f'<DeviceCapability xmlns="{SEP}"><c xmlns="1"/></DeviceCapability>'.encode()
