@@ -684,6 +684,15 @@ class TestProfileQuestions:
             P2018.borrowed_in(body)
 
 
+    def test_borrowed_in_raises_xml_syntax_error_for_a_namespace_uri_with_a_brace(
+        self,
+    ) -> None:
+        """A minimized fuzz_schema_validation crash input: ``xmlns="...}"``, then ``xmlns="1"``."""
+        body = b'<DeviceCapability xmlns="urn:ieee:std:2030.5:n}"><y xmlns="1"/></DeviceCapability>'
+
+        with pytest.raises(etree.XMLSyntaxError, match="invalid namespace URI"):
+            P2018.borrowed_in(body)
+
 def test_the_schema_files_are_the_bundled_ones() -> None:
     assert Path(SCHEMA_DIR / "sep2_schema_2018.xsd").is_file()
     assert Path(SCHEMA_DIR / "sep2_schema_2023.xsd").is_file()
