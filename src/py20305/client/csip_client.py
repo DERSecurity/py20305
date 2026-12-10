@@ -1079,6 +1079,15 @@ class CsipClient:
                 agg_sub_href, raise_on_refusal=True
             )
         except Sep2ProtocolError as exc:
+            # A server may refuse a GET on the list yet hold the subscriptions;
+            # forgetting them would POST a duplicate set every interval.
+            if exc.status_code == 403 and await self._server_serves_end_device_of(agg_sub_href):
+                logger.warning(
+                    "Server refused SubscriptionList %s (HTTP 403) but still serves its "
+                    "EndDevice; skipping this reconcile",
+                    agg_sub_href,
+                )
+                return
             # The resource polls stay suppressed by subscriptions the server no
             # longer holds, so nothing else would notice: a failover to a server
             # without this client's state, or a restart that lost it.
@@ -1095,6 +1104,33 @@ class CsipClient:
             return
         # Reconciliation re-creates a subscription the server dropped.
         await self._subscription_manager.report_reestablished()
+
+    async def _server_serves_end_device_of(self, sub_list_href: str) -> bool:
+        """Whether the server still serves the EndDevice that links ``sub_list_href``.
+
+        False only when that GET is refused with a 403 or 404, or no EndDevice
+        is known to link the list. Any other failure counts as served, so a
+        transient error does not start a recovery.
+        """
+        from py20305.models.sep.sep import EndDevice
+
+        edev_href = next(
+            (
+                edev_state.href
+                for edev_state in self._state.end_devices.values()
+                if edev_state.subscription_list_href == sub_list_href
+            ),
+            None,
+        )
+        if edev_href is None:
+            return False
+        try:
+            await self._http.get(edev_href, EndDevice)
+        except Sep2ProtocolError as exc:
+            return exc.status_code not in (403, 404)
+        except Sep2Error:
+            return True
+        return True
 
     async def _connectivity_probe(self) -> None:
         """Cheap liveness GET, but only when the connection isn't confirmed alive.
@@ -1215,6 +1251,18 @@ class CsipClient:
         started = self._comms_loss_entered_monotonic
         return int(time.monotonic() - started) if started is not None else 0
 
+    async def _current_end_device_list_href(self) -> str | None:
+        """The EndDeviceList link from a DeviceCapability read now.
+
+        Recovery runs before rediscovery, so the discovered DeviceCapability may
+        be another server's: after a failover the EndDeviceList can be
+        elsewhere. The DeviceCapability path itself does not change.
+        """
+        from py20305.models.sep.sep import DeviceCapability
+
+        dcap = await self._http.get(self._dcap_path, DeviceCapability)
+        return _extract_href(dcap.end_device_list_link)
+
     async def _reregister_own_end_device_if_missing(self, recovery: str) -> None:
         """Register the client's own EndDevice in-band, only if the server no longer lists it.
 
@@ -1229,13 +1277,16 @@ class CsipClient:
         # The client method (unlike the web layer) does not refuse the own LFDI;
         # check_duplicate=False avoids re-fetching the list just checked.
         try:
-            if await self._server_lists_end_device(self._own_lfdi):
+            edev_list_href = await self._current_end_device_list_href()
+            if await self._server_lists_end_device(self._own_lfdi, edev_list_href=edev_list_href):
                 logger.info(
                     "%s: own EndDevice still listed by the server; skipping in-band reregistration",
                     recovery,
                 )
             else:
-                await self.register_end_device(lfdi=self._own_lfdi, check_duplicate=False)
+                await self.register_end_device(
+                    lfdi=self._own_lfdi, edev_list_href=edev_list_href, check_duplicate=False
+                )
         except (Sep2Error, ValueError) as exc:
             logger.warning("%s: self-reregistration failed: %s", recovery, exc)
 

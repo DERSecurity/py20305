@@ -2230,6 +2230,12 @@ class TestCommsLossProbe:
         set_last_contact(client, 0)
         with (
             patch.object(
+                client,
+                "_current_end_device_list_href",
+                new_callable=AsyncMock,
+                return_value="/edev",
+            ),
+            patch.object(
                 client, "_server_lists_end_device", new_callable=AsyncMock, return_value=False
             ),
             patch.object(client, "register_end_device", new_callable=AsyncMock) as reg,
@@ -2238,7 +2244,7 @@ class TestCommsLossProbe:
             ) as redisc,
         ):
             await client._comms_loss_probe()
-        reg.assert_awaited_once_with(lfdi="ab" * 20, check_duplicate=False)
+        reg.assert_awaited_once_with(lfdi="ab" * 20, edev_list_href="/edev", check_duplicate=False)
         redisc.assert_awaited_once()
         assert client._comms_loss.active is False
         # Boundary 12345 is long past -> cleared with the mode.
@@ -2254,6 +2260,12 @@ class TestCommsLossProbe:
         client._own_lfdi = "ab" * 20
         with (
             patch.object(
+                client,
+                "_current_end_device_list_href",
+                new_callable=AsyncMock,
+                return_value="/edev",
+            ),
+            patch.object(
                 client, "_server_lists_end_device", new_callable=AsyncMock, return_value=True
             ) as listed,
             patch.object(client, "register_end_device", new_callable=AsyncMock) as reg,
@@ -2262,7 +2274,7 @@ class TestCommsLossProbe:
             ) as redisc,
         ):
             await client._recover_from_comms_loss()
-        listed.assert_awaited_once_with("ab" * 20)
+        listed.assert_awaited_once_with("ab" * 20, edev_list_href="/edev")
         reg.assert_not_awaited()
         redisc.assert_awaited_once()  # recovery otherwise proceeds normally
         assert client._comms_loss.active is False

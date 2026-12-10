@@ -366,6 +366,12 @@ class TestSimulationCoordination:
         self._in_comms_loss(client)
 
         with (
+            patch.object(
+                client,
+                "_current_end_device_list_href",
+                new_callable=AsyncMock,
+                return_value="/edev",
+            ),
             patch.object(client, "_server_lists_end_device", new_callable=AsyncMock) as listed,
             patch.object(client, "register_end_device", new_callable=AsyncMock) as register,
             patch.object(client, "trigger_rediscovery", new_callable=AsyncMock) as rediscover,
@@ -375,7 +381,7 @@ class TestSimulationCoordination:
             # a real round-trip would: without a suspension point here the two
             # calls never interleave and the test would pass with no lock at
             # all.
-            async def slow_lookup(_lfdi):
+            async def slow_lookup(_lfdi, **_kw):
                 await asyncio.sleep(0.05)
                 return False
 

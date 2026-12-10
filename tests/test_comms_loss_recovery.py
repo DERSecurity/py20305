@@ -104,6 +104,9 @@ async def test_full_comms_loss_cycle():
     with (
         # Utility head-end: the EndDevice was removed during the outage.
         patch.object(
+            client, "_current_end_device_list_href", new_callable=AsyncMock, return_value="/edev"
+        ),
+        patch.object(
             client, "_server_lists_end_device", new_callable=AsyncMock, return_value=False
         ),
         patch.object(client, "register_end_device", new_callable=AsyncMock) as reg,
@@ -113,7 +116,7 @@ async def test_full_comms_loss_cycle():
     ):
         await client._comms_loss_probe()
 
-    reg.assert_awaited_once_with(lfdi="aa" * 20, check_duplicate=False)
+    reg.assert_awaited_once_with(lfdi="aa" * 20, edev_list_href="/edev", check_duplicate=False)
     redisc.assert_awaited_once()
     assert client._comms_loss.active is False
     # The boundary is still in the future (the opted-out event is still

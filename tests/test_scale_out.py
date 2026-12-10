@@ -264,6 +264,7 @@ class TestOwnEndDeviceWork:
     ):
         client = CsipClient("https://server.example.com", own_end_device=own)
         client._own_lfdi = lfdi_for(0)
+        client._current_end_device_list_href = AsyncMock(return_value="/edev")  # type: ignore[method-assign]
         client._server_lists_end_device = AsyncMock(return_value=True)  # type: ignore[method-assign]
         client.trigger_rediscovery = AsyncMock(return_value=True)  # type: ignore[method-assign]
         try:
