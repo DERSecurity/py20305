@@ -328,6 +328,24 @@ class SubscriptionManager:
             if state.resubscribe_suppressed:
                 self._forget_subscription(state.subscription_uri)
 
+    def forget_refused(self) -> int:
+        """Remove every active record, without a DELETE, and return how many.
+
+        For a server that refused the client's SubscriptionList: it holds none
+        of these subscriptions. Rediscovery keeps a record whose resource is
+        still wanted without asking the server, so each kept record would stop
+        that resource from being subscribed again while its poll stays
+        suppressed. Records an operator manages are left. A manager that does
+        not maintain the set (see :attr:`maintains_set`) removes nothing.
+        """
+        if not self.maintains_set:
+            self._refuse("forgetting subscriptions the server refused")
+            return 0
+        refused = [state for state in self.active_subscriptions if not state.unmanaged]
+        for state in refused:
+            self._forget_subscription(state.subscription_uri)
+        return len(refused)
+
     def _is_active(self, subscription_uri: str) -> bool:
         """Return whether the store holds an active record at ``subscription_uri`` now.
 

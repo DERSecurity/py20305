@@ -1088,6 +1088,9 @@ class CsipClient:
                 agg_sub_href,
                 exc.status_code,
             )
+            self._subscription_manager.forget_refused()
+            self._update_poll_suppression()
+            await self._reregister_own_end_device_if_missing("Refused SubscriptionList recovery")
             await self.trigger_rediscovery()
             return
         # Reconciliation re-creates a subscription the server dropped.
@@ -1212,6 +1215,30 @@ class CsipClient:
         started = self._comms_loss_entered_monotonic
         return int(time.monotonic() - started) if started is not None else 0
 
+    async def _reregister_own_end_device_if_missing(self, recovery: str) -> None:
+        """Register the client's own EndDevice in-band, only if the server no longer lists it.
+
+        Some head-ends remove EndDevices during an outage, and a server taken
+        over in a failover may never have held it; both expect the client to
+        register again. Others retain it and must not receive a duplicate POST
+        (IEEE 2030.5 §8.5.3). Best-effort: a failure is logged and the caller's
+        recovery continues. ``recovery`` names the caller in the log.
+        """
+        if self._own_lfdi is None or not self._own_end_device:
+            return
+        # The client method (unlike the web layer) does not refuse the own LFDI;
+        # check_duplicate=False avoids re-fetching the list just checked.
+        try:
+            if await self._server_lists_end_device(self._own_lfdi):
+                logger.info(
+                    "%s: own EndDevice still listed by the server; skipping in-band reregistration",
+                    recovery,
+                )
+            else:
+                await self.register_end_device(lfdi=self._own_lfdi, check_duplicate=False)
+        except (Sep2Error, ValueError) as exc:
+            logger.warning("%s: self-reregistration failed: %s", recovery, exc)
+
     async def _recover_from_comms_loss(self) -> None:
         """Recover once communications are restored.
 
@@ -1229,25 +1256,10 @@ class CsipClient:
             simulated=self._comms_loss_simulated,
             at=self._timebase.now(),
         )
-        # 1. In-band self-reregistration, only when the server no longer
-        #    lists our EndDevice: some head-ends remove EndDevices during an
-        #    outage and expect re-registration, while others retain them and
-        #    must not receive a duplicate POST (IEEE 2030.5 §8.5.3).
-        #    Best-effort: a failure is logged and recovery continues (the
-        #    re-poll below is what actually resumes control). The client method
-        #    (unlike the web layer) does not refuse the own LFDI;
-        #    check_duplicate=False avoids re-fetching the list we just checked.
-        if self._own_lfdi is not None and self._own_end_device:
-            try:
-                if await self._server_lists_end_device(self._own_lfdi):
-                    logger.info(
-                        "Comms-loss recovery: own EndDevice still listed by the "
-                        "server; skipping in-band reregistration"
-                    )
-                else:
-                    await self.register_end_device(lfdi=self._own_lfdi, check_duplicate=False)
-            except (Sep2Error, ValueError) as exc:
-                logger.warning("Comms-loss recovery: self-reregistration failed: %s", exc)
+        # 1. In-band self-reregistration if the server no longer lists our
+        #    EndDevice. A failure does not stop recovery: the re-poll below is
+        #    what actually resumes control.
+        await self._reregister_own_end_device_if_missing("Comms-loss recovery")
         # 2. Re-poll schedules, supersede, rebuild timers, manage idle devices per
         #    DDERC. The resume-after boundary makes process_controls skip the
         #    events opted out during the outage.
@@ -1915,6 +1927,7 @@ class CsipClient:
                         "reconnect callback raised; continuing with rediscovery",
                         exc_info=True,
                     )
+            await self._reregister_own_end_device_if_missing("Upstream restart recovery")
             await self.trigger_rediscovery()
         else:
             logger.info(

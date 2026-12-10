@@ -297,10 +297,18 @@ class PollScheduler:
                 pass
 
     async def cancel_all(self, timeout: float = 10.0) -> None:
-        """Signal shutdown and wait for all poll tasks to finish."""
+        """Signal shutdown and wait for all poll tasks to finish.
+
+        A poll task that calls this, as rediscovery started by a poll does, is
+        neither cancelled nor waited for: cancelling it would abort the caller
+        part way. It ends by itself once its callback returns, since shutdown
+        is set.
+        """
         self._shutdown.set()
-        tasks = list(self._tasks.values())
+        caller = asyncio.current_task()
+        tasks = [task for task in self._tasks.values() if task is not caller]
         if not tasks:
+            self._tasks.clear()
             return
 
         for task in tasks:
