@@ -2060,7 +2060,9 @@ class TestSubReconcilePoll:
         client._subscription_manager = mgr
         client._find_agg_sub_href = MagicMock(return_value="/api/v2/edev/AGG/sub")  # type: ignore[method-assign]
         await client._poll_sub_reconcile()
-        mgr.reconcile_with_server.assert_awaited_once_with("/api/v2/edev/AGG/sub")
+        mgr.reconcile_with_server.assert_awaited_once_with(
+            "/api/v2/edev/AGG/sub", raise_on_refusal=True
+        )
         mgr.report_reestablished.assert_awaited_once()
 
     @pytest.mark.asyncio

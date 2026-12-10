@@ -762,6 +762,7 @@ class SubscriptionManager:
         *,
         reestablish_missing: bool = True,
         resources: set[str] | None = None,
+        raise_on_refusal: bool = False,
     ) -> int:
         """Reconcile local subscriptions against the server's SubscriptionList.
 
@@ -797,6 +798,12 @@ class SubscriptionManager:
         the GET was in flight is left as it is, because the list cannot show
         it. A manager that does not maintain the set (see
         :attr:`maintains_set`) does nothing and returns 0.
+
+        A failed GET is logged and returns 0. With ``raise_on_refusal``, a 403 or
+        a 404 on the list is raised instead: the server does not hold this
+        client's registration, which reconciling cannot repair. The 404 is then
+        not read as an empty list, which would re-POST every subscription to a
+        server that cannot accept them.
         """
         from py20305.diagnostics import report
         from py20305.models.sep.sep import SubscriptionList
@@ -807,11 +814,18 @@ class SubscriptionManager:
         # The records as they were when the GET was sent: href -> renewal time.
         before = {s.subscription_uri: s.created_at for s in self.active_subscriptions}
         try:
-            pages = await self._client.get_list(sub_list_href, SubscriptionList)
+            if raise_on_refusal:
+                pages = await self._client.get_list(
+                    sub_list_href, SubscriptionList, absent_as_empty=False
+                )
+            else:
+                pages = await self._client.get_list(sub_list_href, SubscriptionList)
         except Exception as exc:  # a poll-time GET must never throw out of the loop
             # Any GET failure (HTTP error, transport/OSError, malformed payload)
             # is a logged no-op; the next reconcile tick retries.
             status = getattr(exc, "status_code", None)
+            if raise_on_refusal and isinstance(exc, Sep2ProtocolError) and status in (403, 404):
+                raise
             report(
                 "warnings",
                 f"SubscriptionList reconcile GET failed at {sub_list_href}: {exc}",

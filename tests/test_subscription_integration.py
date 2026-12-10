@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,6 +12,7 @@ from py20305.client.csip_client import (
     _SERVER_RESTART_DETECTION_THRESHOLD,
     CsipClient,
 )
+from py20305.client.errors import Sep2ConnectionError, Sep2ListNotFoundError, Sep2ProtocolError
 from py20305.client.state import EndDeviceState
 from py20305.models.sep.sep import Notification
 from py20305.subscription.manager import SubscriptionManager
@@ -1086,8 +1088,8 @@ class TestPollSuppression:
 
         skip = mock_refresh.await_args.kwargs["skip_hrefs"]
         assert "/edev/1/fsa" in skip
-        assert "/edev/2/fsa" not in skip
 
+        assert "/edev/2/fsa" not in skip
 
     @pytest.mark.asyncio
     async def test_the_backstop_poll_refreshes_every_subscribed_fsa_list(
@@ -1326,6 +1328,78 @@ class TestSubscribableChecks:
         assert len(derp_subs) == 1
 
         await client.shutdown()
+
+
+class TestRecoveryWhileSubscribed:
+    """Upstream restart or failover is detected while subscriptions suppress the resource polls."""
+
+    @pytest.mark.asyncio
+    async def test_outage_seen_only_by_the_connectivity_probe_triggers_rediscovery(
+        self, client: CsipClient
+    ):
+        """With every resource subscribed, the connectivity probe is the only
+        scheduled request that reaches the server. An outage it sees for the
+        restart threshold, then an answer, must be treated as an upstream
+        restart: the server that answers may hold none of the client's
+        registration or subscriptions."""
+        scheduled: dict[str, object] = {}
+        with patch.object(
+            client._scheduler,
+            "schedule",
+            side_effect=lambda key, _interval, callback: scheduled.__setitem__(key, callback),
+        ):
+            client._start_polls()
+        probe = scheduled["connectivity"]
+
+        client._http.get = AsyncMock(side_effect=Sep2ConnectionError("unreachable"))  # type: ignore[method-assign]
+        for _ in range(_SERVER_RESTART_DETECTION_THRESHOLD):
+            with contextlib.suppress(Sep2ConnectionError):
+                await probe()  # type: ignore[operator]
+
+        async def answered(*_args: object, **_kwargs: object) -> None:
+            client._http._record_contact(reachable=True)
+
+        client._http.get = AsyncMock(side_effect=answered)  # type: ignore[method-assign]
+        with patch.object(client, "trigger_rediscovery", new_callable=AsyncMock) as rediscover:
+            await probe()  # type: ignore[operator]
+
+        rediscover.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [403, 404])
+    async def test_server_refusing_our_subscription_list_triggers_rediscovery(
+        self,
+        client: CsipClient,
+        sub_manager: SubscriptionManager,
+        mock_http: AsyncMock,
+        status: int,
+    ):
+        """A server that refuses the client's own SubscriptionList does not hold
+        the client's registration: a failover to a server without its state, or
+        a restart that lost it. Reconciling cannot repair that, and the resource
+        polls stay suppressed, so only rediscovery re-registers and re-subscribes."""
+        mock_http.post.return_value = "/edev/1/sub/1"
+        await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+        client._state.end_devices["/edev/1"] = _make_edev_state(sub_list_href="/edev/1/sub")
+
+        async def refusing_get_list(
+            href: str, _model: object, *, absent_as_empty: bool = True, **_kw: object
+        ) -> list[object]:
+            # Sep2Client.get_list reads a first-page 404 as an empty list unless asked not to.
+            if status == 404:
+                if absent_as_empty:
+                    return []
+                raise Sep2ListNotFoundError(f"GET {href}: 404 Not Found")
+            raise Sep2ProtocolError("refused", status)
+
+        mock_http.get_list = AsyncMock(side_effect=refusing_get_list)
+        mock_http.post.reset_mock()
+
+        with patch.object(client, "trigger_rediscovery", new_callable=AsyncMock) as rediscover:
+            await client._poll_sub_reconcile()
+
+        rediscover.assert_awaited_once()
+        mock_http.post.assert_not_awaited()
 
 
 class TestRediscoveryReconciliation:

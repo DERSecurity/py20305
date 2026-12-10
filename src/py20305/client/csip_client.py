@@ -1018,7 +1018,7 @@ class CsipClient:
         # are in flight. Never subscription-suppressed; idle-gated in the probe.
         if self._connection_heartbeat_seconds > 0:
             self._scheduler.schedule(
-                "connectivity", self._connection_heartbeat_seconds, self._connectivity_probe
+                "connectivity", self._connection_heartbeat_seconds, self._poll_connectivity
             )
 
         # Loss-of-communications detector.
@@ -1074,7 +1074,22 @@ class CsipClient:
             return  # no SubscriptionList discovered yet; nothing to reconcile
         if not self._subscription_manager.active_subscriptions:
             return  # nothing to reconcile
-        await self._subscription_manager.reconcile_with_server(agg_sub_href)
+        try:
+            await self._subscription_manager.reconcile_with_server(
+                agg_sub_href, raise_on_refusal=True
+            )
+        except Sep2ProtocolError as exc:
+            # The resource polls stay suppressed by subscriptions the server no
+            # longer holds, so nothing else would notice: a failover to a server
+            # without this client's state, or a restart that lost it.
+            logger.warning(
+                "Server refused SubscriptionList %s (HTTP %s) -- it does not hold this "
+                "client's registration; triggering full rediscovery",
+                agg_sub_href,
+                exc.status_code,
+            )
+            await self.trigger_rediscovery()
+            return
         # Reconciliation re-creates a subscription the server dropped.
         await self._subscription_manager.report_reestablished()
 
@@ -1525,6 +1540,11 @@ class CsipClient:
 
     async def _poll_time(self) -> None:
         await self._poll_with_404_recovery(self._do_poll_time)
+
+    async def _poll_connectivity(self) -> None:
+        # While subscriptions suppress the resource polls, the probe is the only
+        # scheduled request, so its outcomes must count toward restart detection.
+        await self._poll_with_404_recovery(self._connectivity_probe)
 
     async def _do_poll_dcap(self) -> None:
         from py20305.models.sep.sep import DeviceCapability
