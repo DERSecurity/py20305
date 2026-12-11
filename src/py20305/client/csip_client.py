@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import math
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from functools import partial
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
@@ -292,6 +292,13 @@ class CsipClient:
         self._aggregation_reads: dict[str, float] = {}
         self._shutdown_event = asyncio.Event()
         self._rediscovery_lock = asyncio.Lock()
+        #: The task running rediscovery while it holds the lock. Shutdown cancels
+        #: it: a poll task of a scheduler that rediscovery replaced is not reached
+        #: by cancelling the current scheduler.
+        self._rediscovery_task: asyncio.Task[Any] | None = None
+        #: Held while the own EndDevice is checked for and registered. Recoveries
+        #: run from polls with separate locks, and two would POST it twice.
+        self._reregistration_lock = asyncio.Lock()
         #: Held by a DERProgram refresh and by rediscovery while it clears and
         #: rebuilds the discovered state. A refresh run on a partly rebuilt
         #: state sees only the EndDevices walked so far, so it would prune the
@@ -1108,29 +1115,34 @@ class CsipClient:
     async def _server_serves_end_device_of(self, sub_list_href: str) -> bool:
         """Whether the server still serves the EndDevice that links ``sub_list_href``.
 
-        False only when that GET is refused with a 403 or 404, or no EndDevice
-        is known to link the list. Any other failure counts as served, so a
-        transient error does not start a recovery.
+        False when that GET is refused with a 403 or 404, when it returns an
+        EndDevice with another lFDI (a server that reuses the path for another
+        device), or when no EndDevice is known to link the list. Any other
+        failure counts as served, so a transient error does not start a recovery.
         """
         from py20305.models.sep.sep import EndDevice
 
-        edev_href = next(
+        owner = next(
             (
-                edev_state.href
+                (edev_state.href, edev_state.lfdi)
                 for edev_state in self._state.end_devices.values()
                 if edev_state.subscription_list_href == sub_list_href
             ),
             None,
         )
-        if edev_href is None:
+        if owner is None and self._state.subscription_list_href == sub_list_href:
+            # The EndDevice that links the list is outside this client's device filter.
+            owner = self._state.subscription_list_owner
+        if owner is None:
             return False
+        edev_href, lfdi = owner
         try:
-            await self._http.get(edev_href, EndDevice)
+            served = await self._http.get(edev_href, EndDevice)
         except Sep2ProtocolError as exc:
             return exc.status_code not in (403, 404)
         except Sep2Error:
             return True
-        return True
+        return not lfdi or not served.l_fdi or served.l_fdi == lfdi
 
     async def _connectivity_probe(self) -> None:
         """Cheap liveness GET, but only when the connection isn't confirmed alive.
@@ -1276,19 +1288,30 @@ class CsipClient:
             return
         # The client method (unlike the web layer) does not refuse the own LFDI;
         # check_duplicate=False avoids re-fetching the list just checked.
-        try:
-            edev_list_href = await self._current_end_device_list_href()
-            if await self._server_lists_end_device(self._own_lfdi, edev_list_href=edev_list_href):
-                logger.info(
-                    "%s: own EndDevice still listed by the server; skipping in-band reregistration",
-                    recovery,
-                )
-            else:
-                await self.register_end_device(
-                    lfdi=self._own_lfdi, edev_list_href=edev_list_href, check_duplicate=False
-                )
-        except (Sep2Error, ValueError) as exc:
-            logger.warning("%s: self-reregistration failed: %s", recovery, exc)
+        async with self._reregistration_lock:
+            try:
+                edev_list_href = await self._current_end_device_list_href()
+                if edev_list_href is None:
+                    logger.warning(
+                        "%s: the server's DeviceCapability links no EndDeviceList; "
+                        "skipping in-band reregistration",
+                        recovery,
+                    )
+                    return
+                if await self._server_lists_end_device(
+                    self._own_lfdi, edev_list_href=edev_list_href
+                ):
+                    logger.info(
+                        "%s: own EndDevice still listed by the server; "
+                        "skipping in-band reregistration",
+                        recovery,
+                    )
+                else:
+                    await self.register_end_device(
+                        lfdi=self._own_lfdi, edev_list_href=edev_list_href, check_duplicate=False
+                    )
+            except (Sep2Error, ValueError) as exc:
+                logger.warning("%s: self-reregistration failed: %s", recovery, exc)
 
     async def _recover_from_comms_loss(self) -> None:
         """Recover once communications are restored.
@@ -2953,7 +2976,7 @@ class CsipClient:
         # set_assignments, which waits for the lock.
         read_assignments: set[str] = set()
         failed = False
-        async with self._rediscovery_lock:
+        async with self._rediscovery_lock, self._running_rediscovery():
             passes = 0
             # A status=1 resubscribe-suppression is deliberately NOT cleared here.
             # Rediscovery is frequent (structural-change notifications trigger it),
@@ -3273,6 +3296,7 @@ class CsipClient:
         processes share its subscriptions.
         """
         self._shutdown_event.set()
+        await self._cancel_rediscovery_task()
         # Before anything is torn down. An expiry firing later would call
         # clear_comm_loss_simulation() against a stopped notification server and
         # scheduler, and its recovery would reopen the HTTP session this method
@@ -3303,6 +3327,24 @@ class CsipClient:
         await self._tariff_processor.shutdown()
         await self._scheduler.cancel_all(timeout=timeout)
         await self._http.close()
+
+    @contextlib.asynccontextmanager
+    async def _running_rediscovery(self) -> AsyncIterator[None]:
+        """Record the task running rediscovery, for shutdown to cancel, until it ends."""
+        self._rediscovery_task = asyncio.current_task()
+        try:
+            yield
+        finally:
+            self._rediscovery_task = None
+
+    async def _cancel_rediscovery_task(self) -> None:
+        """Cancel a running rediscovery, unless shutdown itself runs in it."""
+        task = self._rediscovery_task
+        if task is None or task.done() or task is asyncio.current_task():
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
     async def __aenter__(self) -> CsipClient:
         return self

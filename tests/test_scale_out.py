@@ -99,6 +99,8 @@ class TestDeviceFilter:
             await client.connect()
 
             assert client.state.subscription_list_href == SUB_LIST
+            # The EndDevice that links it, for telling a refused list from lost registration.
+            assert client.state.subscription_list_owner == ("/edev/0", bytes.fromhex(lfdi_for(0)))
             assert "/derp/1/derc" in fake.sub_posts
         finally:
             await client.shutdown()
