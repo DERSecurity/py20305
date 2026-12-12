@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import math
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from functools import partial
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
@@ -292,10 +292,10 @@ class CsipClient:
         self._aggregation_reads: dict[str, float] = {}
         self._shutdown_event = asyncio.Event()
         self._rediscovery_lock = asyncio.Lock()
-        #: The task running rediscovery while it holds the lock. Shutdown cancels
-        #: it: a poll task of a scheduler that rediscovery replaced is not reached
-        #: by cancelling the current scheduler.
-        self._rediscovery_task: asyncio.Task[Any] | None = None
+        #: A poll task that started rediscovery, left running by the scheduler
+        #: rediscovery replaced. Shutdown cancels it: stopping the current
+        #: scheduler does not reach it.
+        self._detached_poll: asyncio.Task[None] | None = None
         #: Held while the own EndDevice is checked for and registered. Recoveries
         #: run from polls with separate locks, and two would POST it twice.
         self._reregistration_lock = asyncio.Lock()
@@ -2966,6 +2966,8 @@ class CsipClient:
         rediscovery. Most callers ignore the result; the comms-loss recovery path
         uses it to avoid clearing the outage gate on a failed re-poll.
         """
+        if self._shutdown_event.is_set():
+            return False
         if self._rediscovery_lock.locked():
             self._rediscovery_pending = True
             logger.debug("Rediscovery already in progress, will re-run after completion")
@@ -2976,7 +2978,7 @@ class CsipClient:
         # set_assignments, which waits for the lock.
         read_assignments: set[str] = set()
         failed = False
-        async with self._rediscovery_lock, self._running_rediscovery():
+        async with self._rediscovery_lock:
             passes = 0
             # A status=1 resubscribe-suppression is deliberately NOT cleared here.
             # Rediscovery is frequent (structural-change notifications trigger it),
@@ -2995,6 +2997,8 @@ class CsipClient:
                 this_pass = self._rediscovery_passes
                 logger.info("Rediscovery: resetting polls (preserving event processor)")
                 await self._scheduler.cancel_all()
+                if self._scheduler.detached_caller is not None:
+                    self._detached_poll = self._scheduler.detached_caller
                 self._scheduler = self._new_scheduler()
                 # Cancel renewal task (reconciliation handles subscriptions)
                 if self._renewal_task and not self._renewal_task.done():
@@ -3296,7 +3300,7 @@ class CsipClient:
         processes share its subscriptions.
         """
         self._shutdown_event.set()
-        await self._cancel_rediscovery_task()
+        await self._cancel_detached_poll(timeout)
         # Before anything is torn down. An expiry firing later would call
         # clear_comm_loss_simulation() against a stopped notification server and
         # scheduler, and its recovery would reopen the HTTP session this method
@@ -3328,23 +3332,16 @@ class CsipClient:
         await self._scheduler.cancel_all(timeout=timeout)
         await self._http.close()
 
-    @contextlib.asynccontextmanager
-    async def _running_rediscovery(self) -> AsyncIterator[None]:
-        """Record the task running rediscovery, for shutdown to cancel, until it ends."""
-        self._rediscovery_task = asyncio.current_task()
-        try:
-            yield
-        finally:
-            self._rediscovery_task = None
-
-    async def _cancel_rediscovery_task(self) -> None:
-        """Cancel a running rediscovery, unless shutdown itself runs in it."""
-        task = self._rediscovery_task
+    async def _cancel_detached_poll(self, timeout: float) -> None:
+        """Cancel a poll task still running the rediscovery it started, waiting
+        at most ``timeout``. A rediscovery in a task of the host's is left to it."""
+        task = self._detached_poll
         if task is None or task.done() or task is asyncio.current_task():
             return
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        _done, pending = await asyncio.wait({task}, timeout=timeout)
+        if pending:
+            logger.warning("Rediscovery started by a poll did not stop within %.1fs", timeout)
 
     async def __aenter__(self) -> CsipClient:
         return self

@@ -1709,6 +1709,70 @@ class TestRecoveryWhileSubscribed:
                     await poll
 
     @pytest.mark.asyncio
+    async def test_rediscovery_asked_for_after_shutdown_began_does_not_start(
+        self, client: CsipClient
+    ):
+        """A recovery poll still waiting on its requests when shutdown begins
+        may ask for rediscovery afterwards. That rediscovery would run past
+        shutdown against a closed session, so it must not start."""
+        outcomes: list[bool] = []
+        stopping = asyncio.Event()
+
+        async def slow_stop() -> None:
+            stopping.set()
+            await asyncio.sleep(0.05)
+
+        async def recovers_late() -> None:
+            await stopping.wait()
+            outcomes.append(await client.trigger_rediscovery())
+
+        assert client._notification_server is not None
+        with (
+            patch("py20305.client.csip_client.discover", new_callable=AsyncMock) as discover,
+            patch.object(client._notification_server, "stop", side_effect=slow_stop),
+        ):
+            client._scheduler.schedule("recovers-late", 3600, recovers_late)
+            poll = client._scheduler._tasks["recovers-late"]
+            try:
+                await client.shutdown()
+                await asyncio.wait([poll], timeout=5)
+                assert outcomes == [False]
+                discover.assert_not_awaited()
+            finally:
+                poll.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await poll
+
+    @pytest.mark.asyncio
+    async def test_shutdown_leaves_a_rediscovery_in_a_host_task_to_the_host(
+        self, client: CsipClient
+    ):
+        """Shutdown stops what the client runs, not a task of the host's that
+        happens to be running rediscovery, such as a take-over of devices."""
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_discover(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            await release.wait()
+
+        with patch("py20305.client.csip_client.discover", side_effect=slow_discover):
+            host = asyncio.create_task(client.trigger_rediscovery())
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                await client.shutdown()
+                assert not host.done()
+                release.set()
+                await asyncio.wait_for(host, timeout=5)
+                assert not host.cancelled()
+            finally:
+                release.set()
+                host.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await host
+                await client._scheduler.cancel_all()
+
+    @pytest.mark.asyncio
     async def test_rediscovery_started_by_a_scheduled_poll_completes_and_rearms_polls(
         self, client: CsipClient
     ):
