@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,6 +12,7 @@ from py20305.client.csip_client import (
     _SERVER_RESTART_DETECTION_THRESHOLD,
     CsipClient,
 )
+from py20305.client.errors import Sep2ConnectionError, Sep2ListNotFoundError, Sep2ProtocolError
 from py20305.client.state import EndDeviceState
 from py20305.models.sep.sep import Notification
 from py20305.subscription.manager import SubscriptionManager
@@ -87,6 +89,44 @@ def _make_edev_state(
         derp_list_subscribable=derp_list_subscribable,
     )
     return state
+
+
+_STANDBY_EDEV_LIST = "/standby/edev"
+
+
+def _standby(
+    client: CsipClient,
+    *,
+    lists_own_end_device: bool = False,
+    serves_end_device: bool = False,
+    served_lfdi: bytes = b"\xab\xcd",
+) -> contextlib.AbstractContextManager[object]:
+    """Make the client's transport a standby taken over in a failover, whose
+    DeviceCapability links an EndDeviceList the previous server did not use.
+
+    It refuses the EndDevice at /edev/1 unless ``serves_end_device``, and then
+    serves it with ``served_lfdi``.
+    """
+    own_lfdi = bytes.fromhex(client._own_lfdi or "")
+
+    async def get(href: str, _model: object, **_kw: object) -> object:
+        if href == client._dcap_path:
+            dcap = MagicMock()
+            dcap.end_device_list_link.href = _STANDBY_EDEV_LIST
+            return dcap
+        if href == "/edev/1" and serves_end_device:
+            return MagicMock(l_fdi=served_lfdi)
+        raise Sep2ProtocolError("refused", 403)
+
+    async def get_list(href: str, _model: object, **_kw: object) -> list[object]:
+        assert href == _STANDBY_EDEV_LIST
+        page = MagicMock()
+        page.end_device = [MagicMock(l_fdi=own_lfdi)] if lists_own_end_device else []
+        return [page]
+
+    return patch.multiple(
+        client._http, get=AsyncMock(side_effect=get), get_list=AsyncMock(side_effect=get_list)
+    )
 
 
 class TestAutoSubscribe:
@@ -1088,7 +1128,6 @@ class TestPollSuppression:
         assert "/edev/1/fsa" in skip
         assert "/edev/2/fsa" not in skip
 
-
     @pytest.mark.asyncio
     async def test_the_backstop_poll_refreshes_every_subscribed_fsa_list(
         self, client: CsipClient, sub_manager: SubscriptionManager, mock_http: AsyncMock
@@ -1326,6 +1365,435 @@ class TestSubscribableChecks:
         assert len(derp_subs) == 1
 
         await client.shutdown()
+
+
+class TestRecoveryWhileSubscribed:
+    """Upstream restart or failover is detected while subscriptions suppress the resource polls."""
+
+    @pytest.mark.asyncio
+    async def test_outage_seen_only_by_the_connectivity_probe_triggers_rediscovery(
+        self, client: CsipClient
+    ):
+        """With every resource subscribed, the connectivity probe is the only
+        scheduled request that reaches the server. An outage it sees for the
+        restart threshold, then an answer, must be treated as an upstream
+        restart: the server that answers may hold none of the client's
+        registration or subscriptions."""
+        scheduled: dict[str, object] = {}
+        with patch.object(
+            client._scheduler,
+            "schedule",
+            side_effect=lambda key, _interval, callback: scheduled.__setitem__(key, callback),
+        ):
+            client._start_polls()
+        probe = scheduled["connectivity"]
+
+        client._http.get = AsyncMock(side_effect=Sep2ConnectionError("unreachable"))  # type: ignore[method-assign]
+        for _ in range(_SERVER_RESTART_DETECTION_THRESHOLD):
+            with contextlib.suppress(Sep2ConnectionError):
+                await probe()  # type: ignore[operator]
+
+        async def answered(*_args: object, **_kwargs: object) -> None:
+            client._http._record_contact(reachable=True)
+
+        client._http.get = AsyncMock(side_effect=answered)  # type: ignore[method-assign]
+        with patch.object(client, "trigger_rediscovery", new_callable=AsyncMock) as rediscover:
+            await probe()  # type: ignore[operator]
+
+        rediscover.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [403, 404])
+    async def test_server_refusing_our_subscription_list_triggers_rediscovery(
+        self,
+        client: CsipClient,
+        sub_manager: SubscriptionManager,
+        mock_http: AsyncMock,
+        status: int,
+    ):
+        """A server that refuses the client's own SubscriptionList does not hold
+        the client's registration: a failover to a server without its state, or
+        a restart that lost it. Reconciling cannot repair that, and the resource
+        polls stay suppressed, so only rediscovery re-registers and re-subscribes."""
+        mock_http.post.return_value = "/edev/1/sub/1"
+        await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+        client._state.end_devices["/edev/1"] = _make_edev_state(sub_list_href="/edev/1/sub")
+
+        async def refusing_get_list(
+            href: str, _model: object, *, absent_as_empty: bool = True, **_kw: object
+        ) -> list[object]:
+            # Sep2Client.get_list reads a first-page 404 as an empty list unless asked not to.
+            if status == 404:
+                if absent_as_empty:
+                    return []
+                raise Sep2ListNotFoundError(f"GET {href}: 404 Not Found")
+            raise Sep2ProtocolError("refused", status)
+
+        mock_http.get_list = AsyncMock(side_effect=refusing_get_list)
+        mock_http.post.reset_mock()
+
+        with (
+            _standby(client),
+            patch.object(client, "trigger_rediscovery", new_callable=AsyncMock) as rediscover,
+        ):
+            await client._poll_sub_reconcile()
+
+        rediscover.assert_awaited_once()
+        mock_http.post.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_403_on_the_subscription_list_of_a_served_end_device_changes_nothing(
+        self,
+        client: CsipClient,
+        sub_manager: SubscriptionManager,
+        mock_http: AsyncMock,
+    ):
+        """A server may refuse a GET on the SubscriptionList yet still serve the
+        client's EndDevice and hold its subscriptions. Forgetting and POSTing
+        them again would give that server a duplicate set every interval."""
+        await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+        client._state.end_devices["/edev/1"] = _make_edev_state(sub_list_href="/edev/1/sub")
+        mock_http.get_list = AsyncMock(side_effect=Sep2ProtocolError("refused", 403))
+        mock_http.post.reset_mock()
+
+        with (
+            _standby(client, serves_end_device=True),
+            patch.object(client, "trigger_rediscovery", new_callable=AsyncMock) as rediscover,
+        ):
+            await client._poll_sub_reconcile()
+
+        rediscover.assert_not_awaited()
+        mock_http.post.assert_not_awaited()
+        assert [s.subscribed_resource for s in sub_manager.active_subscriptions] == [
+            "/edev/1/fsa"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_refused_subscription_list_recovery_subscribes_again_on_an_empty_list(
+        self,
+        client: CsipClient,
+        sub_manager: SubscriptionManager,
+        mock_http: AsyncMock,
+    ):
+        """A standby taken over in a failover may serve the same paths and an
+        empty SubscriptionList. The client's record for a resource it still
+        wants must not survive rediscovery, or that resource is never
+        subscribed again and its poll stays suppressed."""
+        mock_http.post.return_value = "/edev/1/sub/1"
+        await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+        edev_state = _make_edev_state(
+            sub_list_href="/edev/1/sub",
+            fsa_list_link_href="/edev/1/fsa",
+            fsa_list_subscribable=True,
+        )
+        client._state.end_devices["/edev/1"] = edev_state
+
+        async def standby_get_list(
+            href: str, _model: object, *, absent_as_empty: bool = True, **_kw: object
+        ) -> list[object]:
+            if href == "/edev/1/sub" and not absent_as_empty:
+                raise Sep2ListNotFoundError(f"GET {href}: 404 Not Found")
+            return []
+
+        async def populate_state(_http: object, state: object, **_kw: object) -> None:
+            state.end_devices["/edev/1"] = edev_state  # type: ignore[attr-defined]
+
+        mock_http.get_list = AsyncMock(side_effect=standby_get_list)
+        mock_http.post.reset_mock()
+        mock_http.post.return_value = "/edev/1/sub/7"
+
+        with patch(
+            "py20305.client.csip_client.discover",
+            new_callable=AsyncMock,
+            side_effect=populate_state,
+        ):
+            await client._poll_sub_reconcile()
+        try:
+            mock_http.post.assert_awaited()
+            assert [s.subscription_uri for s in sub_manager.active_subscriptions] == [
+                "/edev/1/sub/7"
+            ]
+        finally:
+            await client._scheduler.cancel_all()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("listed", [False, True])
+    async def test_refused_subscription_list_recovery_registers_a_missing_own_end_device(
+        self,
+        client: CsipClient,
+        sub_manager: SubscriptionManager,
+        mock_http: AsyncMock,
+        listed: bool,
+    ):
+        """A failover standby may not list the client's own EndDevice, and then
+        no schedule or subscription can be restored until it is registered. Its
+        EndDeviceList may be at another path than the previous server's. One
+        that lists the EndDevice must not receive a duplicate registration."""
+        await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+        client._state.end_devices["/edev/1"] = _make_edev_state(sub_list_href="/edev/1/sub")
+        client._own_lfdi = "abcd"
+        mock_http.get_list = AsyncMock(side_effect=Sep2ProtocolError("refused", 403))
+        steps: list[str] = []
+
+        async def register(**kw: object) -> None:
+            steps.append(f"register at {kw['edev_list_href']}")
+
+        async def rediscover() -> bool:
+            steps.append("rediscover")
+            return True
+
+        with (
+            _standby(client, lists_own_end_device=listed),
+            patch.object(client, "register_end_device", side_effect=register),
+            patch.object(client, "trigger_rediscovery", side_effect=rediscover),
+        ):
+            await client._poll_sub_reconcile()
+
+        registered = [f"register at {_STANDBY_EDEV_LIST}"]
+        assert steps == (["rediscover"] if listed else [*registered, "rediscover"])
+
+    @pytest.mark.asyncio
+    async def test_upstream_restart_recovery_registers_a_missing_own_end_device(
+        self, client: CsipClient
+    ):
+        """A restarted server may have lost the client's own EndDevice, and a
+        failover standby may list EndDevices at another path."""
+        client._own_lfdi = "abcd"
+        client._poll_failure_count = _SERVER_RESTART_DETECTION_THRESHOLD
+        steps: list[str] = []
+
+        async def register(**kw: object) -> None:
+            steps.append(f"register at {kw['edev_list_href']}")
+
+        async def rediscover() -> bool:
+            steps.append("rediscover")
+            return True
+
+        with (
+            _standby(client),
+            patch.object(client, "register_end_device", side_effect=register),
+            patch.object(client, "trigger_rediscovery", side_effect=rediscover),
+        ):
+            await client._note_successful_contact()
+
+        assert steps == [f"register at {_STANDBY_EDEV_LIST}", "rediscover"]
+
+    @pytest.mark.asyncio
+    async def test_403_on_the_subscription_list_of_a_filtered_out_served_end_device_changes_nothing(
+        self,
+        client: CsipClient,
+        sub_manager: SubscriptionManager,
+        mock_http: AsyncMock,
+    ):
+        """The EndDevice that links the SubscriptionList may be outside this
+        client's device filter. A 403 on the list while the server still serves
+        that EndDevice must not drop the subscriptions either."""
+        await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+        client._state.subscription_list_href = "/edev/1/sub"
+        client._state.subscription_list_owner = ("/edev/1", b"\xab\xcd")
+        mock_http.get_list = AsyncMock(side_effect=Sep2ProtocolError("refused", 403))
+
+        with (
+            _standby(client, serves_end_device=True),
+            patch.object(client, "trigger_rediscovery", new_callable=AsyncMock) as rediscover,
+        ):
+            await client._poll_sub_reconcile()
+
+        rediscover.assert_not_awaited()
+        assert len(sub_manager.active_subscriptions) == 1
+
+    @pytest.mark.asyncio
+    async def test_403_on_the_subscription_list_recovers_when_its_path_serves_another_end_device(
+        self,
+        client: CsipClient,
+        sub_manager: SubscriptionManager,
+        mock_http: AsyncMock,
+    ):
+        """A standby that reuses the path for another device's EndDevice does
+        not hold this client's registration."""
+        await sub_manager.subscribe("/edev/1/sub", "/edev/1/fsa", "FSAList")
+        client._state.end_devices["/edev/1"] = _make_edev_state(sub_list_href="/edev/1/sub")
+        mock_http.get_list = AsyncMock(side_effect=Sep2ProtocolError("refused", 403))
+
+        with (
+            _standby(client, serves_end_device=True, served_lfdi=b"\x01\x02"),
+            patch.object(client, "trigger_rediscovery", new_callable=AsyncMock) as rediscover,
+        ):
+            await client._poll_sub_reconcile()
+
+        rediscover.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_recoveries_register_the_own_end_device_once(
+        self, client: CsipClient
+    ):
+        """Upstream-restart and comms-loss recovery run from polls with separate
+        locks, and after a long outage both may start at once. The server must
+        receive one registration, not two (IEEE 2030.5 §8.5.3)."""
+        client._own_lfdi = "abcd"
+        registered: list[str] = []
+
+        # Each request yields to the event loop, as a round-trip would, so the
+        # two recoveries interleave.
+        async def lists_own(_lfdi: str, **_kw: object) -> bool:
+            await asyncio.sleep(0.05)
+            return bool(registered)
+
+        async def register(**_kw: object) -> None:
+            await asyncio.sleep(0.01)
+            registered.append("POST")
+
+        with (
+            patch.object(
+                client,
+                "_current_end_device_list_href",
+                new_callable=AsyncMock,
+                return_value="/edev",
+            ),
+            patch.object(client, "_server_lists_end_device", side_effect=lists_own),
+            patch.object(client, "register_end_device", side_effect=register),
+        ):
+            await asyncio.gather(
+                client._reregister_own_end_device_if_missing("Upstream restart recovery"),
+                client._reregister_own_end_device_if_missing("Comms-loss recovery"),
+            )
+
+        assert registered == ["POST"]
+
+    @pytest.mark.asyncio
+    async def test_recovery_does_not_register_without_a_current_end_device_list(
+        self, client: CsipClient
+    ):
+        """A DeviceCapability that links no EndDeviceList gives no current
+        address, and the previous server's must not be used instead."""
+        client._own_lfdi = "abcd"
+        with (
+            patch.object(
+                client, "_current_end_device_list_href", new_callable=AsyncMock, return_value=None
+            ),
+            patch.object(client, "_server_lists_end_device", new_callable=AsyncMock) as listed,
+            patch.object(client, "register_end_device", new_callable=AsyncMock) as register,
+        ):
+            await client._reregister_own_end_device_if_missing("Upstream restart recovery")
+
+        listed.assert_not_awaited()
+        register.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_stops_a_rediscovery_started_by_a_scheduled_poll(
+        self, client: CsipClient
+    ):
+        """A poll that starts rediscovery belongs to the scheduler rediscovery
+        replaces, so stopping the current scheduler does not reach it. Shutdown
+        must stop that rediscovery, or it keeps running against a closed session."""
+        started = asyncio.Event()
+
+        async def stalled_discover(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        async def detects_restart() -> None:
+            await client.trigger_rediscovery()
+
+        old_scheduler = client._scheduler
+        with patch("py20305.client.csip_client.discover", side_effect=stalled_discover):
+            old_scheduler.schedule("detects-restart", 3600, detects_restart)
+            poll = old_scheduler._tasks["detects-restart"]
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                await client.shutdown()
+                assert poll.done()
+            finally:
+                poll.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await poll
+
+    @pytest.mark.asyncio
+    async def test_rediscovery_asked_for_after_shutdown_began_does_not_start(
+        self, client: CsipClient
+    ):
+        """A recovery poll still waiting on its requests when shutdown begins
+        may ask for rediscovery afterwards. That rediscovery would run past
+        shutdown against a closed session, so it must not start."""
+        outcomes: list[bool] = []
+        stopping = asyncio.Event()
+
+        async def slow_stop() -> None:
+            stopping.set()
+            await asyncio.sleep(0.05)
+
+        async def recovers_late() -> None:
+            await stopping.wait()
+            outcomes.append(await client.trigger_rediscovery())
+
+        assert client._notification_server is not None
+        with (
+            patch("py20305.client.csip_client.discover", new_callable=AsyncMock) as discover,
+            patch.object(client._notification_server, "stop", side_effect=slow_stop),
+        ):
+            client._scheduler.schedule("recovers-late", 3600, recovers_late)
+            poll = client._scheduler._tasks["recovers-late"]
+            try:
+                await client.shutdown()
+                await asyncio.wait([poll], timeout=5)
+                assert outcomes == [False]
+                discover.assert_not_awaited()
+            finally:
+                poll.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await poll
+
+    @pytest.mark.asyncio
+    async def test_shutdown_leaves_a_rediscovery_in_a_host_task_to_the_host(
+        self, client: CsipClient
+    ):
+        """Shutdown stops what the client runs, not a task of the host's that
+        happens to be running rediscovery, such as a take-over of devices."""
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_discover(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            await release.wait()
+
+        with patch("py20305.client.csip_client.discover", side_effect=slow_discover):
+            host = asyncio.create_task(client.trigger_rediscovery())
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                await client.shutdown()
+                assert not host.done()
+                release.set()
+                await asyncio.wait_for(host, timeout=5)
+                assert not host.cancelled()
+            finally:
+                release.set()
+                host.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await host
+                await client._scheduler.cancel_all()
+
+    @pytest.mark.asyncio
+    async def test_rediscovery_started_by_a_scheduled_poll_completes_and_rearms_polls(
+        self, client: CsipClient
+    ):
+        """Rediscovery tears the scheduler down. When a scheduled poll started it,
+        tearing down must not cancel that poll part way, or the rebuild never runs
+        and no poll is scheduled again."""
+        outcomes: list[bool] = []
+
+        async def detects_restart() -> None:
+            outcomes.append(await client.trigger_rediscovery())
+
+        old_scheduler = client._scheduler
+        with patch("py20305.client.csip_client.discover", new_callable=AsyncMock):
+            old_scheduler.schedule("detects-restart", 3600, detects_restart)
+            await asyncio.wait([old_scheduler._tasks["detects-restart"]], timeout=5)
+        try:
+            assert outcomes == [True]
+            assert client._scheduler is not old_scheduler
+            assert "connectivity" in client._scheduler.active_keys
+        finally:
+            await client._scheduler.cancel_all()
 
 
 class TestRediscoveryReconciliation:

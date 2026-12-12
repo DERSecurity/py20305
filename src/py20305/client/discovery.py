@@ -938,6 +938,7 @@ async def discover(
                         )
                 if state.subscription_list_href is None:
                     state.subscription_list_href = sub_list_href
+                    state.subscription_list_owner = (edev_href, lfdi)
 
             if device_filter is not None and not device_filter(edev_href, lfdi.hex()):
                 logger.debug("EndDevice %s is outside this client's device filter", edev_href)

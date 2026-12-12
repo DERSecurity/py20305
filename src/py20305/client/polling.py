@@ -100,6 +100,8 @@ class PollScheduler:
             raise ValueError(f"heartbeat_seconds must be positive, got {heartbeat_seconds}")
         self._heartbeat_seconds = heartbeat_seconds
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        #: The poll task that called :meth:`cancel_all`, which it left running.
+        self.detached_caller: asyncio.Task[None] | None = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._shutdown = asyncio.Event()
         self._last_skip_log: dict[str, float] = {}
@@ -297,10 +299,20 @@ class PollScheduler:
                 pass
 
     async def cancel_all(self, timeout: float = 10.0) -> None:
-        """Signal shutdown and wait for all poll tasks to finish."""
+        """Signal shutdown and wait for all poll tasks to finish.
+
+        A poll task that calls this, as rediscovery started by a poll does, is
+        neither cancelled nor waited for: cancelling it would abort the caller
+        part way. It ends by itself once its callback returns, since shutdown
+        is set, and :attr:`detached_caller` names it meanwhile.
+        """
         self._shutdown.set()
-        tasks = list(self._tasks.values())
+        caller = asyncio.current_task()
+        tasks = [task for task in self._tasks.values() if task is not caller]
+        if len(tasks) < len(self._tasks):
+            self.detached_caller = caller
         if not tasks:
+            self._tasks.clear()
             return
 
         for task in tasks:

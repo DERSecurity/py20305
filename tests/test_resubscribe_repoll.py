@@ -302,7 +302,7 @@ class TestReestablishedSubscription:
         )
         manager.mark_cancelled(control_list.subscription_uri)
 
-        async def reconcile(_href: str) -> None:
+        async def reconcile(_href: str, **_kwargs: object) -> None:
             # The server's list lacks the subscription, so reconciliation makes it again.
             await manager.subscribe("/edev/1/sub", "/derp/1/derc", "DERControlList")
 

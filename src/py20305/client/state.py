@@ -274,6 +274,8 @@ class DiscoveredState:
     #: whether or not a device filter left that EndDevice out of
     #: ``end_devices``. The client subscribes there.
     subscription_list_href: str | None = None
+    #: The href and lFDI of the EndDevice that linked ``subscription_list_href``.
+    subscription_list_owner: tuple[str, bytes] | None = None
 
     #: Pricing function set (opt-in). When False, the tariff tree is not
     #: discovered or polled. Populated from the client configuration at init.
@@ -315,6 +317,7 @@ class DiscoveredState:
         self.poll_rates.clear()
         self.csip_aus_mode = False
         self.subscription_list_href = None
+        self.subscription_list_owner = None
         # pricing_enabled is a config flag (set at client init), not discovered
         # state -- preserve it across rediscovery.
         self.fsa_time.clear()

@@ -99,6 +99,8 @@ class TestDeviceFilter:
             await client.connect()
 
             assert client.state.subscription_list_href == SUB_LIST
+            # The EndDevice that links it, for telling a refused list from lost registration.
+            assert client.state.subscription_list_owner == ("/edev/0", bytes.fromhex(lfdi_for(0)))
             assert "/derp/1/derc" in fake.sub_posts
         finally:
             await client.shutdown()
@@ -264,6 +266,7 @@ class TestOwnEndDeviceWork:
     ):
         client = CsipClient("https://server.example.com", own_end_device=own)
         client._own_lfdi = lfdi_for(0)
+        client._current_end_device_list_href = AsyncMock(return_value="/edev")  # type: ignore[method-assign]
         client._server_lists_end_device = AsyncMock(return_value=True)  # type: ignore[method-assign]
         client.trigger_rediscovery = AsyncMock(return_value=True)  # type: ignore[method-assign]
         try:
