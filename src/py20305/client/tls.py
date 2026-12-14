@@ -134,11 +134,71 @@ class CertChainError(ssl.SSLCertVerificationError):
     """
 
 
+#: Smallest public key accepted anywhere in the server's chain, by key type, in
+#: bits. ``@SECLEVEL=0``, which the mandatory AES-128-CCM-8 suite needs, removes
+#: OpenSSL's own key-size and signature checks from chain verification as well as
+#: from suite selection. These put back what security level 2 enforces (112-bit
+#: security, NIST SP 800-57 Part 1 Rev. 5, Table 2) after the handshake.
+_MIN_KEY_BITS = {"ec": 224, "rsa": 2048, "dsa": 2048}
+#: Hashes a certificate in the chain may be signed with. SHA-1 falls below 112-bit
+#: collision resistance; SHA-224 sits exactly at it, with no margin, and is
+#: refused as well, so a signature needs SHA-256 or longer.
+_ACCEPTED_SIGNATURE_HASHES = frozenset({"sha256", "sha384", "sha512"})
+
+
+def weak_certificate_reason(chain_der: list[bytes]) -> str | None:
+    """Why a certificate chain falls below a 112-bit security floor, or None.
+
+    Checks every certificate's public key size and the hash it is signed with.
+    The root is included: a weak trust anchor weakens everything under it.
+    Ed25519 and Ed448 keys meet the floor by construction.
+
+    Args:
+        chain_der: DER-encoded certificates, leaf first.
+    """
+    from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
+
+    for der in chain_der:
+        cert = x509.load_der_x509_certificate(der)
+        key = cert.public_key()
+        subject = cert.subject.rfc4514_string() or "(no subject)"
+        if isinstance(key, ed25519.Ed25519PublicKey | ed448.Ed448PublicKey):
+            continue
+        if isinstance(key, ec.EllipticCurvePublicKey):
+            kind, bits = "ec", key.curve.key_size
+        elif isinstance(key, rsa.RSAPublicKey):
+            kind, bits = "rsa", key.key_size
+        elif isinstance(key, dsa.DSAPublicKey):
+            kind, bits = "dsa", key.key_size
+        else:
+            return f"{subject}: unsupported key type"
+        if bits < _MIN_KEY_BITS[kind]:
+            return f"{subject}: {kind.upper()} key of {bits} bits"
+        algorithm = cert.signature_hash_algorithm
+        if algorithm is not None and algorithm.name not in _ACCEPTED_SIGNATURE_HASHES:
+            return f"{subject}: signed with {algorithm.name}"
+    return None
+
+
+def verify_certificate_strength(chain_der: list[bytes]) -> None:
+    """Refuse a chain below the 112-bit floor.
+
+    Raises:
+        CertChainError: If a certificate in the chain has a key or signature
+            hash weaker than 112-bit security.
+    """
+    reason = weak_certificate_reason(chain_der)
+    if reason is not None:
+        raise CertChainError(f"certificate below the 112-bit security floor: {reason}")
+
+
 def verify_ieee2030_5_chain(chain_der: list[bytes]) -> None:
     """Validate a verified cert chain against IEEE 2030.5 PKI requirements.
 
-    Checks intermediate CA certificates (all except leaf and root) for
-    extensions that IEEE 2030.5 and RFC 5280 prohibit or constrain:
+    Every certificate, the leaf and the root included, is first held to the
+    112-bit floor of :func:`verify_certificate_strength`. Then the intermediate
+    CA certificates (all except leaf and root) are checked for extensions that
+    IEEE 2030.5 and RFC 5280 prohibit or constrain:
 
     - Extended Key Usage MUST NOT be marked critical on CA certs
       (IEEE 2030.5 Section 6.11.3)
@@ -152,6 +212,7 @@ def verify_ieee2030_5_chain(chain_der: list[bytes]) -> None:
     Raises:
         CertChainError: If any CA cert violates IEEE 2030.5 requirements.
     """
+    verify_certificate_strength(chain_der)
     if len(chain_der) < 2:
         return
 

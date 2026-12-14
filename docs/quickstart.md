@@ -30,6 +30,11 @@ its certificate — not by anything you configure. Three files:
 - a client certificate and its private key, issued by a CA the server trusts
 - the CA bundle that signed the *server*, so your client can verify it
 
+Every certificate in the server's chain, its root included, must be at least as strong as
+112-bit security: a 2048-bit RSA key or a 224-bit elliptic-curve key, signed with SHA-256 or
+longer. The client closes a connection to a server whose chain is weaker before it sends a
+request, and reports the certificate that failed.
+
 Your LFDI, the 40-hex identifier the utility registers, is derived from the
 client certificate:
 
