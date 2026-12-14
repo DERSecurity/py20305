@@ -4,7 +4,7 @@
 # Both images are pinned by digest so every build uses the same ones. The base
 # image's digest is the one its latest tag pointed to on 2026-12-02. Dependabot
 # opens a pull request when that tag or the uv tag moves.
-FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
+FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
 
 FROM gcr.io/oss-fuzz-base/base-builder-python@sha256:082662bb4b0e1e1335bf1856ee2cfeee2198b1bf6f9314b534495f535f354726
 COPY --from=uv /uv /usr/local/bin/uv
