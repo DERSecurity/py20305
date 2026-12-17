@@ -49,6 +49,10 @@ Nothing yet.
   rediscovery starts once shutdown has begun. A rediscovery running in a task of the host's is
   left to that task.
 
+  These fixes add backward-compatible API: `SubscriptionManager.forget_refused()`, the
+  keyword-only `raise_on_refusal` argument of `SubscriptionManager.reconcile_with_server()`
+  (default `False`), and `PollScheduler.detached_caller`.
+
 ## [1.2.0] - 2026-12-04
 
 ### Added
