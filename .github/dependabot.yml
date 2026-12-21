@@ -3,11 +3,19 @@
 # are enabled separately in the repository settings and still arrive as soon as
 # an advisory is published.
 #
-# Minor and patch releases are grouped into one pull request per ecosystem, so
-# a week of bumps costs one CI run. Every bump is still listed in that pull
-# request. Major releases get their own pull request because they are the ones
-# that can break the build.
+# Every version update, from every entry below, arrives in one pull request a
+# week, so a week of bumps costs one CI run and one review. Every bump is still
+# listed in that pull request. Major releases are included: when one breaks the
+# build, add an `ignore` rule for it to its entry until the code supports it, so
+# it does not hold back the rest of the week's updates.
 version: 2
+
+multi-ecosystem-groups:
+  dependencies:
+    schedule:
+      interval: weekly
+      day: monday
+
 updates:
   # uv.lock, which pins the versions CI tests against, the build tools CI and
   # the images use, and the dependencies the images install. Dependabot updates
@@ -15,40 +23,34 @@ updates:
   # when a release falls outside it.
   - package-ecosystem: uv
     directory: /
-    schedule:
-      interval: weekly
-      day: monday
-    groups:
-      python-minor-and-patch:
-        update-types: [minor, patch]
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
+    ignore:
+      # Under xsdata 26.12, text after a childless element is dropped instead
+      # of raising XmlParseError, which fails
+      # test_from_xml_stray_text_after_a_child_raises_xml_parse_error.
+      # Updating xsdata-pydantic to 26.12 raises xsdata to 26.12 in uv.lock,
+      # so both are held. Remove both entries once from_xml handles xsdata 26.12.
+      - dependency-name: xsdata
+        versions: [">= 26.12"]
+      - dependency-name: xsdata-pydantic
+        versions: [">= 26.12"]
 
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
-      day: monday
-    groups:
-      actions-minor-and-patch:
-        update-types: [minor, patch]
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
 
   # Base image and uv image of the published container, pinned by digest.
   - package-ecosystem: docker
     directory: /
-    schedule:
-      interval: weekly
-      day: monday
-    groups:
-      docker-minor-and-patch:
-        update-types: [minor, patch]
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
 
   # Base image and uv image of the ClusterFuzzLite build, pinned by digest.
   # Dependabot updates the base image's digest when its latest tag moves, and
   # the uv tag and digest for a new uv release.
   - package-ecosystem: docker
     directory: /.clusterfuzzlite
-    schedule:
-      interval: weekly
-      day: monday
-    groups:
-      fuzz-docker-minor-and-patch:
-        update-types: [minor, patch]
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
