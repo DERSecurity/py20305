@@ -222,12 +222,47 @@ def test_from_xml_truncated_xml_raises_xml_parse_error():
             b'<TimeLink href="/tm"/>x</DeviceCapability>',
             DeviceCapability,
         ),
+        (
+            b'<DeviceCapability xmlns="urn:ieee:std:2030.5:ns" href="/dcap">'
+            b'x<TimeLink href="/tm"/></DeviceCapability>',
+            DeviceCapability,
+        ),
+        (
+            b'<DeviceCapability xmlns="urn:ieee:std:2030.5:ns" href="/dcap">'
+            b'<TimeLink href="/tm"/><EndDeviceListLink href="/edev" all="1"/>x'
+            b'<MirrorUsagePointListLink href="/mup" all="0"/></DeviceCapability>',
+            DeviceCapability,
+        ),
     ],
 )
-def test_from_xml_stray_text_after_a_child_raises_xml_parse_error(body, model):
-    """Text between child elements makes xsdata raise TypeError; from_xml wraps it."""
-    with pytest.raises(XmlParseError):
+def test_from_xml_stray_text_beside_a_child_raises_xml_parse_error(body, model):
+    """Text before, between or after the child elements of a 2030.5 element is rejected."""
+    with pytest.raises(XmlParseError, match="beside the child elements"):
         from_xml(body, model)
+
+
+def test_from_xml_whitespace_between_children_is_accepted():
+    """Indentation and line breaks between child elements are not stray text."""
+    body = (
+        b'<DeviceCapability xmlns="urn:ieee:std:2030.5:ns" href="/dcap">\n'
+        b'  <TimeLink href="/tm"/>\n'
+        b"</DeviceCapability>\n"
+    )
+    dcap = from_xml(body, DeviceCapability)
+    assert dcap.time_link is not None
+    assert dcap.time_link.href == "/tm"
+
+
+def test_from_xml_text_inside_a_foreign_extension_element_is_not_checked():
+    """Mixed text inside an element from another namespace, carried in a wildcard, parses."""
+    body = (
+        b'<DeviceCapability xmlns="urn:ieee:std:2030.5:ns" href="/dcap">'
+        b'<TimeLink href="/tm"/>'
+        b'<v:note xmlns:v="urn:example:vendor">see <v:b>this</v:b> text</v:note>'
+        b"</DeviceCapability>"
+    )
+    dcap = from_xml(body, DeviceCapability)
+    assert dcap.time_link is not None
 
 
 def test_xml_parse_error_is_value_error():
