@@ -25,7 +25,11 @@ from dataclasses import dataclass
 import aiohttp
 
 from py20305._log import get_logger
-from py20305.client.tls import CertChainError, verify_ieee2030_5_chain
+from py20305.client.tls import (
+    CertChainError,
+    verify_certificate_strength,
+    verify_ieee2030_5_chain,
+)
 from py20305.tls_policy import connection_details
 
 logger = get_logger(__name__)
@@ -212,13 +216,25 @@ class Ieee2030TCPConnector(aiohttp.TCPConnector):
     def _audit_peer_chain(transport: object) -> None:
         """Run the IEEE 2030.5 profile audit on ``transport``'s peer chain.
 
-        A no-op when the transport isn't TLS or the chain can't be reached
-        (Python < 3.13) -- basic ``CERT_REQUIRED`` verification already ran. Raises
-        :class:`CertChainError` when the chain violates the IEEE 2030.5 profile.
+        A no-op when the transport isn't TLS. Where the verified chain can't be
+        reached (Python < 3.13, or an empty chain) the profile audit is skipped
+        -- basic ``CERT_REQUIRED`` verification already ran -- but the server's
+        own certificate is still held to the 112-bit floor, and a certificate
+        that cannot be read at all is refused: the floor fails closed. Raises
+        :class:`CertChainError` when the chain violates the IEEE 2030.5 profile
+        or the floor.
         """
         ssl_obj = transport.get_extra_info("ssl_object")  # type: ignore[attr-defined]
         if ssl_obj is None:
             return
         chain = _verified_chain_der(ssl_obj)
-        if chain is not None:
+        if chain:
             verify_ieee2030_5_chain(chain)
+            return
+        get_leaf = getattr(ssl_obj, "getpeercert", None)
+        leaf = get_leaf(binary_form=True) if get_leaf is not None else None
+        if not leaf:
+            raise CertChainError(
+                "the server certificate could not be read for the 112-bit strength check"
+            )
+        verify_certificate_strength([leaf])

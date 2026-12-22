@@ -25,16 +25,6 @@ updates:
     directory: /
     patterns: ["*"]
     multi-ecosystem-group: dependencies
-    ignore:
-      # Under xsdata 26.12, text after a childless element is dropped instead
-      # of raising XmlParseError, which fails
-      # test_from_xml_stray_text_after_a_child_raises_xml_parse_error.
-      # Updating xsdata-pydantic to 26.12 raises xsdata to 26.12 in uv.lock,
-      # so both are held. Remove both entries once from_xml handles xsdata 26.12.
-      - dependency-name: xsdata
-        versions: [">= 26.12"]
-      - dependency-name: xsdata-pydantic
-        versions: [">= 26.12"]
 
   - package-ecosystem: github-actions
     directory: /

@@ -429,12 +429,18 @@ class TestIeee2030TCPConnector:
         transport = self._transport_with_chain(None, ssl_present=False)
         Ieee2030TCPConnector._audit_peer_chain(transport)  # no ssl_object -> skip
 
-    def test_audit_skips_when_no_verified_chain(self):
+    def test_audit_checks_the_leaf_when_no_verified_chain(self):
         # Python < 3.13: ssl_object without get_verified_chain -> basic TLS already
-        # ran, so skip rather than reject.
-        transport = self._transport_with_chain(None)
+        # ran, so the profile audit is skipped, but the server's own certificate is
+        # still held to the 112-bit floor.
+        leaf = _generate_chain_der(eku_critical=True)[0]
+        ssl_obj = MagicMock(spec=["getpeercert"])
+        ssl_obj.getpeercert.return_value = leaf
+        transport = MagicMock()
+        transport.get_extra_info.return_value = ssl_obj
         Ieee2030TCPConnector._audit_peer_chain(transport)  # no raise
-        assert _verified_chain_der(transport.get_extra_info.return_value) is None
+        assert _verified_chain_der(ssl_obj) is None
+        ssl_obj.getpeercert.assert_called_once_with(binary_form=True)
 
     @pytest.mark.asyncio
     async def test_wrap_create_connection_rejects_bad_chain_and_closes(self):

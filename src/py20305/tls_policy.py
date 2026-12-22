@@ -135,7 +135,7 @@ class TlsPolicy:
         for name in ("min_version", "max_version"):
             value = getattr(self, name)
             if value is not None and value not in _VERSIONS:
-                raise ValueError(f"{where}.{name} is \"1.2\" or \"1.3\"; got {value!r}")
+                raise ValueError(f'{where}.{name} is "1.2" or "1.3"; got {value!r}')
         if not isinstance(self.pqc, bool):
             raise ValueError(f"{where}.pqc is true or false; got {self.pqc!r}")
         low, high = self.min_version, self.max_version
@@ -186,8 +186,7 @@ class TlsPolicy:
     def is_default(self) -> bool:
         """Return True when the policy changes nothing."""
         return not self.pqc and all(
-            getattr(self, name) is None
-            for name in ("min_version", "max_version") + _LIST_FIELDS
+            getattr(self, name) is None for name in ("min_version", "max_version") + _LIST_FIELDS
         )
 
     def effective(self) -> TlsPolicy:
@@ -248,7 +247,8 @@ class TlsPolicy:
             _set(context, "set_ciphersuites", ":".join(policy.ciphersuites), where, "ciphersuites")
             # OpenSSL drops an unknown TLS 1.3 suite name without an error.
             active = {
-                cipher["name"] for cipher in context.get_ciphers()
+                cipher["name"]
+                for cipher in context.get_ciphers()
                 if cipher.get("protocol") == "TLSv1.3"
             }
             unknown = [name for name in policy.ciphersuites if name not in active]

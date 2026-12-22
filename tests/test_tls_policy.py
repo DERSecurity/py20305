@@ -53,8 +53,10 @@ def _write_pki(directory: Path, *, ml_dsa: bool) -> dict[str, Path]:
     """
 
     def new_key():  # type: ignore[no-untyped-def]
-        return mldsa.MLDSA65PrivateKey.generate() if ml_dsa else ec.generate_private_key(
-            ec.SECP256R1()
+        return (
+            mldsa.MLDSA65PrivateKey.generate()
+            if ml_dsa
+            else ec.generate_private_key(ec.SECP256R1())
         )
 
     digest = None if ml_dsa else hashes.SHA256()
@@ -114,6 +116,7 @@ def _write_pki(directory: Path, *, ml_dsa: bool) -> dict[str, Path]:
 
 def _server_context(paths: dict[str, Path], policy: TlsPolicy) -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     policy.apply(context)
     context.load_cert_chain(str(paths["server_cert"]), str(paths["server_key"]))
     context.load_verify_locations(str(paths["ca"]))
@@ -217,10 +220,14 @@ def test_pqc_refuses_classical_groups_and_signatures():
 def test_pqc_fills_post_quantum_defaults():
     policy = TlsPolicy(pqc=True).effective()
     assert (policy.min_version, policy.max_version) == ("1.3", "1.3")
-    assert policy.groups == PQC_DEFAULT_GROUPS == (
-        "X25519MLKEM768",
-        "SecP256r1MLKEM768",
-        "SecP384r1MLKEM1024",
+    assert (
+        policy.groups
+        == PQC_DEFAULT_GROUPS
+        == (
+            "X25519MLKEM768",
+            "SecP256r1MLKEM768",
+            "SecP384r1MLKEM1024",
+        )
     )
     assert policy.sigalgs == ML_DSA_SIGALGS == ("mldsa87", "mldsa65", "mldsa44")
     assert policy.ciphersuites == PQC_DEFAULT_CIPHERSUITES == ("TLS_AES_256_GCM_SHA384",)
@@ -394,6 +401,7 @@ def test_default_client_is_refused_by_a_pqc_server(tmp_path):
     paths = _write_pki(tmp_path, ml_dsa=True)
     server = _server_context(paths, TlsPolicy(pqc=True))
     client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client.minimum_version = ssl.TLSVersion.TLSv1_2
     client.load_verify_locations(str(paths["ca"]))
     client.set_groups("x25519:secp256r1")
     with pytest.raises(ssl.SSLError):
