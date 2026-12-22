@@ -11,6 +11,7 @@ from cryptography import x509
 from cryptography.x509.oid import ExtensionOID
 
 from py20305._log import get_logger
+from py20305.tls_policy import TlsPolicy
 
 logger = get_logger(__name__)
 
@@ -75,6 +76,39 @@ class TlsConfig:
     # override per peer (e.g. "X-LFDI") when a peer expects a different header.
     # Only honored when send_lfdi_header is True.
     lfdi_header_name: str = "LFDI"
+    # Replaces the IEEE 2030.5 defaults above for each setting it names: versions,
+    # TLS 1.2 suites, TLS 1.3 suites, groups and signature schemes. None keeps them.
+    # Anything beyond TLS 1.2 is outside IEEE 2030.5 §6.4; see py20305.tls_policy.
+    policy: TlsPolicy | None = None
+
+
+def check_policy(config: TlsConfig) -> None:
+    """Refuse a policy that conflicts with ``additional_ciphers`` or with the certificate.
+
+    ``additional_ciphers`` is deprecated in favor of ``policy.ciphers``; the two
+    cannot be combined, and neither can ``additional_ciphers`` and ``policy.pqc``.
+
+    Raises:
+        ValueError: Naming the conflicting settings.
+    """
+    policy = config.policy
+    if policy is None or policy.is_default():
+        return
+    where = policy.where
+    if config.additional_ciphers and policy.ciphers is not None:
+        raise ValueError(
+            f"{where}.additional_ciphers cannot be combined with {where}.ciphers; "
+            f"list every suite in {where}.ciphers"
+        )
+    if config.additional_ciphers and policy.pqc:
+        raise ValueError(
+            f"{where}.additional_ciphers adds TLS 1.2 suites, which {where}.pqc does not use; "
+            "remove it"
+        )
+    if policy.pqc:
+        policy.check_certificate(
+            Path(config.client_cert).read_bytes(), source=str(config.client_cert)
+        )
 
 
 def build_cipher_string(config: TlsConfig) -> str:
@@ -116,10 +150,14 @@ def create_ssl_context(config: TlsConfig) -> ssl.SSLContext:
     ctx.check_hostname = config.check_hostname
     if config.additional_ciphers:
         logger.warning(
-            "TLS cipher policy relaxed beyond IEEE 2030.5 baseline; additional ciphers: %s",
+            "TLS cipher policy relaxed beyond IEEE 2030.5 baseline; additional ciphers: %s "
+            "(additional_ciphers is deprecated; list every suite in the policy's ciphers instead)",
             ", ".join(config.additional_ciphers),
         )
     ctx.set_ciphers(build_cipher_string(config))
+    if config.policy is not None and not config.policy.is_default():
+        check_policy(config)
+        config.policy.apply(ctx)
     ctx.load_cert_chain(str(config.client_cert), str(config.client_key))
     ctx.load_verify_locations(str(config.ca_cert))
     ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN

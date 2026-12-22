@@ -26,6 +26,7 @@ import aiohttp
 
 from py20305._log import get_logger
 from py20305.client.tls import CertChainError, verify_ieee2030_5_chain
+from py20305.tls_policy import connection_details
 
 logger = get_logger(__name__)
 
@@ -53,6 +54,10 @@ class SocketPair:
     tls_version: str | None = None
     tls_cipher: str | None = None
     peer_cert_sha256: str | None = None
+    #: The key-exchange group and the signature schemes, known on Python 3.15 or later.
+    tls_group: str | None = None
+    tls_server_sigalg: str | None = None
+    tls_client_sigalg: str | None = None
 
 
 def socket_pair_of(transport: object) -> SocketPair:
@@ -70,11 +75,12 @@ def socket_pair_of(transport: object) -> SocketPair:
     except Exception:  # pylint: disable=broad-exception-caught
         return SocketPair(local=None, remote=None)
     version = cipher = fingerprint = None
+    details: dict[str, str | None] = {}
     if ssl_obj is not None:
         try:
-            version = ssl_obj.version()
-            negotiated = ssl_obj.cipher()
-            cipher = negotiated[0] if negotiated else None
+            details = connection_details(ssl_obj)
+            version = details["version"]
+            cipher = details["cipher"]
             der = ssl_obj.getpeercert(binary_form=True)
             fingerprint = hashlib.sha256(der).hexdigest() if der else None
         except Exception:  # pylint: disable=broad-exception-caught
@@ -85,6 +91,9 @@ def socket_pair_of(transport: object) -> SocketPair:
         tls_version=version,
         tls_cipher=cipher,
         peer_cert_sha256=fingerprint,
+        tls_group=details.get("group"),
+        tls_server_sigalg=details.get("server_sigalg"),
+        tls_client_sigalg=details.get("client_sigalg"),
     )
 
 

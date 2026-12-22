@@ -51,6 +51,45 @@ error: invalid configuration in client.yaml:
   devices.0.sunspec.lfdi: Value error, lfdi must be 40 hex characters (length is 8, must be 40)
 ```
 
+## TLS policy
+
+By default the client uses what IEEE 2030.5 requires: TLS 1.2 with
+`ECDHE-ECDSA-AES256-GCM-SHA384` and the mandatory `ECDHE-ECDSA-AES128-CCM8`
+(IEEE 2030.5-2023 §6.4 and §6.7). The `tls` section can replace any part of that.
+Each list replaces the default list for that setting; it never adds to it.
+
+| Key | What it replaces |
+|---|---|
+| `min_version`, `max_version` | The TLS versions: `"1.2"` or `"1.3"`. |
+| `ciphers` | The TLS 1.2 suites. Each entry names exactly one suite. |
+| `ciphersuites` | The TLS 1.3 suites, in order. |
+| `groups` | The key-exchange groups, in order. |
+| `sigalgs` | The signature schemes. |
+| `pqc` | All of the above: post-quantum only (see below). |
+
+`pqc: true` restricts the connection to TLS 1.3 with ML-KEM key exchange
+(`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`), ML-DSA signatures
+(`mldsa87`, `mldsa65`, `mldsa44`) and `TLS_AES_256_GCM_SHA384`. The client
+certificate must carry an ML-DSA key. `groups`, `sigalgs` and `ciphersuites` can
+narrow those choices; `groups` and `sigalgs` must stay post-quantum.
+
+```yaml
+tls:
+  client_cert: certs/client-mldsa.pem
+  client_key: certs/client-mldsa.key
+  ca_cert: certs/ca-mldsa.pem
+  pqc: true
+```
+
+Anything other than TLS 1.2 is outside IEEE 2030.5. Use it only with a server
+that supports it; a server that does not will refuse the handshake.
+
+`ciphersuites`, `groups`, `sigalgs` and `pqc` need Python 3.15 or later, and
+`pqc` needs OpenSSL 3.5 or later. On an older platform the client refuses the
+configuration instead of ignoring the setting. The notification listener applies
+the same policy. `additional_ciphers` still works but is deprecated: list every
+suite in `ciphers` instead.
+
 ## The server's schema
 
 IEEE 2030.5-2018 and 2030.5-2023 share one namespace, so a message cannot be
