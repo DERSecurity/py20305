@@ -120,6 +120,42 @@ def _reorder_csipaus_extensions(xml_str: str) -> str:
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + body
 
 
+#: The whitespace characters XML defines (XML 1.0, production S). Other
+#: Unicode spaces, such as U+00A0, are character data.
+_XML_WHITESPACE = " \t\r\n"
+
+
+def _reject_stray_text(text: str) -> None:
+    """Raise ValueError if a 2030.5 or CSIP-AUS element has text beside its child elements.
+
+    xsdata accepts and drops such text in some releases (26.12 does, for a type with
+    a wildcard), so the check does not depend on the parser. A body that is not
+    well-formed is left to xsdata, which reports the syntax error.
+    """
+    try:
+        root = parse_untrusted(text.encode("utf-8"))
+    except etree.XMLSyntaxError:
+        return
+    for element in root.iter():
+        if not isinstance(element.tag, str):
+            continue
+        if etree.QName(element).namespace not in _ELEMENT_ONLY_NAMESPACES:
+            continue
+        # Comments and processing instructions are not child elements: a simple
+        # value such as <currentTime>1<!-- note --></currentTime> stays valid.
+        if not any(isinstance(node.tag, str) for node in element):
+            continue
+        # Text around a comment or processing instruction is still text beside
+        # the child elements, so every node's tail is checked.
+        for piece in (element.text, *(node.tail for node in element)):
+            stray = (piece or "").strip(_XML_WHITESPACE)
+            if stray:
+                raise ValueError(
+                    f"text {stray[:40]!r} beside the child elements of "
+                    f"<{etree.QName(element).localname}>"
+                )
+
+
 def from_xml(xml: bytes | str, model_type: type[T]) -> T:
     """Deserialize XML bytes to a typed Pydantic model.
 
@@ -136,6 +172,7 @@ def from_xml(xml: bytes | str, model_type: type[T]) -> T:
         text = xml
         body_length = len(text.encode("utf-8"))
     try:
+        _reject_stray_text(text)
         return _parser.from_string(text, model_type)
     except XmlParseError:
         raise
@@ -147,9 +184,8 @@ def from_xml(xml: bytes | str, model_type: type[T]) -> T:
         # fires when the root element is wrong or required attributes
         # are absent -- this is the path the user's "empty 200" and
         # "wrong root element" bugs travelled before being wrapped).
-        # xsdata raises TypeError for well-formed XML with stray text after
-        # a child element in a type that has a wildcard, such as
-        # ``<Time><currentTime>1</currentTime>x</Time>``.
+        # Some xsdata releases also raise TypeError for stray text after a
+        # child element; _reject_stray_text catches that case first.
         snippet = " ".join(text[:200].split())
         if body_length == 0:
             detail = "empty body"
@@ -214,6 +250,12 @@ EXTENSION_SCHEMAS: dict[str, tuple[str, str]] = {
         "https://csipaus.org/ns/v1.3-beta/storage",
     ),
 }
+
+#: Namespaces whose types have element-only content: IEEE 2030.5 and each
+#: CSIP-AUS extension namespace, matched exactly. None of their complex types is
+#: declared mixed, so non-whitespace text beside a child element is invalid
+#: there. Elements in any other namespace, carried in a wildcard, are not checked.
+_ELEMENT_ONLY_NAMESPACES = frozenset({NS_SEP, *EXTENSION_SCHEMAS})
 
 
 #: Elements of an extension namespace that are resources of their own, so may be

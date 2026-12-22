@@ -6,6 +6,7 @@ from lxml import etree
 from py20305.models.csipaus.tariff import CsipausTimeTariffIntervalList
 from py20305.models.sep.sep import (
     Dercapability,
+    DercontrolBase,
     DeviceCapability,
     EndDeviceList,
     Registration,
@@ -222,12 +223,96 @@ def test_from_xml_truncated_xml_raises_xml_parse_error():
             b'<TimeLink href="/tm"/>x</DeviceCapability>',
             DeviceCapability,
         ),
+        (
+            b'<DeviceCapability xmlns="urn:ieee:std:2030.5:ns" href="/dcap">'
+            b'x<TimeLink href="/tm"/></DeviceCapability>',
+            DeviceCapability,
+        ),
+        (
+            b'<DeviceCapability xmlns="urn:ieee:std:2030.5:ns" href="/dcap">'
+            b'<TimeLink href="/tm"/><EndDeviceListLink href="/edev" all="1"/>x'
+            b'<MirrorUsagePointListLink href="/mup" all="0"/></DeviceCapability>',
+            DeviceCapability,
+        ),
+        (
+            b'<DeviceCapability xmlns="urn:ieee:std:2030.5:ns" href="/dcap">'
+            b'<!-- note -->x<TimeLink href="/tm"/></DeviceCapability>',
+            DeviceCapability,
+        ),
+        (
+            b'<DeviceCapability xmlns="urn:ieee:std:2030.5:ns" href="/dcap">'
+            b'<TimeLink href="/tm"/>&#160;</DeviceCapability>',
+            DeviceCapability,
+        ),
     ],
 )
-def test_from_xml_stray_text_after_a_child_raises_xml_parse_error(body, model):
-    """Text between child elements makes xsdata raise TypeError; from_xml wraps it."""
-    with pytest.raises(XmlParseError):
+def test_from_xml_stray_text_beside_a_child_raises_xml_parse_error(body, model):
+    """Text before, between or after the child elements of a 2030.5 element is rejected.
+
+    Text beside a comment counts, and so does a non-breaking space, which XML
+    treats as character data rather than whitespace.
+    """
+    with pytest.raises(XmlParseError, match="beside the child elements"):
         from_xml(body, model)
+
+
+def test_from_xml_whitespace_between_children_is_accepted():
+    """Indentation and line breaks between child elements are not stray text."""
+    body = (
+        b'<DeviceCapability xmlns="urn:ieee:std:2030.5:ns" href="/dcap">\n'
+        b'  <TimeLink href="/tm"/>\n'
+        b"</DeviceCapability>\n"
+    )
+    dcap = from_xml(body, DeviceCapability)
+    assert dcap.time_link is not None
+    assert dcap.time_link.href == "/tm"
+
+
+@pytest.mark.parametrize(
+    "namespace",
+    [
+        "https://csipaus.org/ns",
+        "https://csipaus.org/ns/v1.3",
+        "https://csipaus.org/ns/v1.3-beta/storage",
+    ],
+)
+def test_from_xml_stray_text_in_a_csipaus_extension_raises_xml_parse_error(namespace):
+    """Text beside the children of a CSIP-AUS extension element is rejected in each namespace."""
+    body = (
+        f'<DERControlBase xmlns="urn:ieee:std:2030.5:ns" xmlns:csipaus="{namespace}">'
+        "<csipaus:opModImpLimW><multiplier>0</multiplier>x<value>5</value></csipaus:opModImpLimW>"
+        "</DERControlBase>"
+    ).encode()
+    with pytest.raises(XmlParseError, match="beside the child elements"):
+        from_xml(body, DercontrolBase)
+
+
+@pytest.mark.parametrize("node", ["<!-- note -->", "<?vendor note?>"])
+def test_from_xml_comment_inside_a_simple_value_is_accepted(node):
+    """A comment or processing instruction is not a child element, so the value's text is valid."""
+    body = (
+        '<Time xmlns="urn:ieee:std:2030.5:ns">'
+        f"<currentTime>1{node}</currentTime><dstEndTime>0</dstEndTime>"
+        "<dstOffset>0</dstOffset><dstStartTime>0</dstStartTime>"
+        "<quality>7</quality><tzOffset>0</tzOffset></Time>"
+    ).encode()
+    assert from_xml(body, Time).current_time.value == 1
+
+
+@pytest.mark.parametrize("namespace", ["urn:example:vendor", "urn:ieee:std:2030.5:ns:vendor"])
+def test_from_xml_text_inside_a_foreign_extension_element_is_not_checked(namespace):
+    """Mixed text inside an element from another namespace, carried in a wildcard, parses.
+
+    A namespace that only starts with the IEEE 2030.5 URI is a different namespace.
+    """
+    body = (
+        '<DeviceCapability xmlns="urn:ieee:std:2030.5:ns" href="/dcap">'
+        '<TimeLink href="/tm"/>'
+        f'<v:note xmlns:v="{namespace}">see <v:b>this</v:b> text</v:note>'
+        "</DeviceCapability>"
+    ).encode()
+    dcap = from_xml(body, DeviceCapability)
+    assert dcap.time_link is not None
 
 
 def test_xml_parse_error_is_value_error():
