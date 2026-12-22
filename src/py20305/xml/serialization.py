@@ -120,11 +120,9 @@ def _reorder_csipaus_extensions(xml_str: str) -> str:
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + body
 
 
-# Namespaces whose types have element-only content. No IEEE 2030.5 or CSIP-AUS
-# complex type is declared mixed, so non-whitespace text beside a child element
-# is invalid there. The CSIP-AUS prefix also matches its 1.3 namespace.
-# Elements in other namespaces, carried in a wildcard, are not checked.
-_ELEMENT_ONLY_NAMESPACES = (NS_SEP, NS_CSIPAUS)
+#: The whitespace characters XML defines (XML 1.0, production S). Other
+#: Unicode spaces, such as U+00A0, are character data.
+_XML_WHITESPACE = " \t\r\n"
 
 
 def _reject_stray_text(text: str) -> None:
@@ -139,15 +137,21 @@ def _reject_stray_text(text: str) -> None:
     except etree.XMLSyntaxError:
         return
     for element in root.iter():
-        if not isinstance(element.tag, str) or len(element) == 0:
+        if not isinstance(element.tag, str):
             continue
-        namespace = etree.QName(element).namespace or ""
-        if not namespace.startswith(_ELEMENT_ONLY_NAMESPACES):
+        if etree.QName(element).namespace not in _ELEMENT_ONLY_NAMESPACES:
             continue
-        for piece in (element.text, *(child.tail for child in element)):
-            if piece and piece.strip():
+        # Comments and processing instructions are not child elements: a simple
+        # value such as <currentTime>1<!-- note --></currentTime> stays valid.
+        if not any(isinstance(node.tag, str) for node in element):
+            continue
+        # Text around a comment or processing instruction is still text beside
+        # the child elements, so every node's tail is checked.
+        for piece in (element.text, *(node.tail for node in element)):
+            stray = (piece or "").strip(_XML_WHITESPACE)
+            if stray:
                 raise ValueError(
-                    f"text {piece.strip()[:40]!r} beside the child elements of "
+                    f"text {stray[:40]!r} beside the child elements of "
                     f"<{etree.QName(element).localname}>"
                 )
 
@@ -246,6 +250,12 @@ EXTENSION_SCHEMAS: dict[str, tuple[str, str]] = {
         "https://csipaus.org/ns/v1.3-beta/storage",
     ),
 }
+
+#: Namespaces whose types have element-only content: IEEE 2030.5 and each
+#: CSIP-AUS extension namespace, matched exactly. None of their complex types is
+#: declared mixed, so non-whitespace text beside a child element is invalid
+#: there. Elements in any other namespace, carried in a wildcard, are not checked.
+_ELEMENT_ONLY_NAMESPACES = frozenset({NS_SEP, *EXTENSION_SCHEMAS})
 
 
 #: Elements of an extension namespace that are resources of their own, so may be
