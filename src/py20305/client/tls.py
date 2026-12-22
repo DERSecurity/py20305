@@ -141,27 +141,79 @@ class CertChainError(ssl.SSLCertVerificationError):
 #: security, NIST SP 800-57 Part 1 Rev. 5, Table 2) after the handshake.
 _MIN_KEY_BITS = {"ec": 224, "rsa": 2048, "dsa": 2048}
 #: Hashes a certificate in the chain may be signed with. SHA-1 falls below 112-bit
-#: collision resistance; SHA-224 sits exactly at it, with no margin, and is
-#: refused as well, so a signature needs SHA-256 or longer.
-_ACCEPTED_SIGNATURE_HASHES = frozenset({"sha256", "sha384", "sha512"})
+#: collision resistance; SHA-224 and SHA3-224 sit exactly at it, with no margin,
+#: and are refused as well, which is stricter than security level 2. A signature
+#: needs SHA-256, SHA3-256 or longer.
+_ACCEPTED_SIGNATURE_HASHES = frozenset(
+    {"sha256", "sha384", "sha512", "sha3-256", "sha3-384", "sha3-512"}
+)
+
+
+def _is_self_signed(cert: x509.Certificate) -> bool:
+    """Whether ``cert`` names itself as issuer and its own key verifies its signature.
+
+    The signature is checked by hand rather than with
+    ``Certificate.verify_directly_issued_by``, which refuses SHA-1: an old root
+    self-signed with SHA-1 is exactly the case this has to recognize.
+    """
+    from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+    from cryptography.hazmat.primitives.asymmetric import dsa, ec, padding, rsa
+
+    if cert.subject != cert.issuer:
+        return False
+    try:
+        key = cert.public_key()
+        algorithm = cert.signature_hash_algorithm
+        if algorithm is None:
+            return False
+        if isinstance(key, ec.EllipticCurvePublicKey):
+            key.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(algorithm))
+        elif isinstance(key, rsa.RSAPublicKey):
+            params = cert.signature_algorithm_parameters
+            pad = params if isinstance(params, padding.PSS) else padding.PKCS1v15()
+            key.verify(cert.signature, cert.tbs_certificate_bytes, pad, algorithm)
+        elif isinstance(key, dsa.DSAPublicKey):
+            key.verify(cert.signature, cert.tbs_certificate_bytes, algorithm)
+        else:
+            return False
+    except (InvalidSignature, UnsupportedAlgorithm, ValueError, TypeError):
+        return False
+    return True
 
 
 def weak_certificate_reason(chain_der: list[bytes]) -> str | None:
     """Why a certificate chain falls below a 112-bit security floor, or None.
 
     Checks every certificate's public key size and the hash it is signed with.
-    The root is included: a weak trust anchor weakens everything under it.
+    The root's key is included: a weak trust anchor weakens everything under it.
     Ed25519 and Ed448 keys meet the floor by construction.
+
+    A self-signed root's own signature hash is not checked, as security level 2
+    does not check it: a trust anchor is trusted because it is in the trust
+    store, and its self-signature carries no weight. The exemption covers only
+    the last certificate and only when its own key verifies it, so a trust
+    anchor that is not self-signed (an intermediate trusted directly) is still
+    held to the hash floor.
+
+    A certificate that cannot be parsed, or whose key or signature algorithm is
+    not recognized, is reported as a reason: the floor fails closed.
 
     Args:
         chain_der: DER-encoded certificates, leaf first.
     """
+    from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 
-    for der in chain_der:
-        cert = x509.load_der_x509_certificate(der)
-        key = cert.public_key()
+    for index, der in enumerate(chain_der):
+        try:
+            cert = x509.load_der_x509_certificate(der)
+        except ValueError as exc:
+            return f"certificate {index} in the chain cannot be parsed: {exc}"
         subject = cert.subject.rfc4514_string() or "(no subject)"
+        try:
+            key = cert.public_key()
+        except (ValueError, UnsupportedAlgorithm) as exc:
+            return f"{subject}: public key cannot be read: {exc}"
         if isinstance(key, ed25519.Ed25519PublicKey | ed448.Ed448PublicKey):
             continue
         if isinstance(key, ec.EllipticCurvePublicKey):
@@ -174,9 +226,16 @@ def weak_certificate_reason(chain_der: list[bytes]) -> str | None:
             return f"{subject}: unsupported key type"
         if bits < _MIN_KEY_BITS[kind]:
             return f"{subject}: {kind.upper()} key of {bits} bits"
-        algorithm = cert.signature_hash_algorithm
-        if algorithm is not None and algorithm.name not in _ACCEPTED_SIGNATURE_HASHES:
-            return f"{subject}: signed with {algorithm.name}"
+        try:
+            algorithm = cert.signature_hash_algorithm
+        except UnsupportedAlgorithm:
+            oid = cert.signature_algorithm_oid.dotted_string
+            return f"{subject}: signature algorithm {oid} is not recognized"
+        if algorithm is None or algorithm.name in _ACCEPTED_SIGNATURE_HASHES:
+            continue
+        if index == len(chain_der) - 1 and _is_self_signed(cert):
+            continue
+        return f"{subject}: signed with {algorithm.name}"
     return None
 
 
