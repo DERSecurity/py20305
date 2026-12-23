@@ -51,7 +51,10 @@ Nothing yet.
   Python 3.11 and 3.12, which cannot return the verified chain, the server's own certificate is
   checked. A connection that fails the check, including one whose certificate cannot be parsed,
   is closed and the request fails with a certificate error that names the certificate and the
-  reason.
+  reason. The check is always on and has no setting to turn it off. This is a security fix
+  rather than a breaking change, so it ships in a minor release: a client that reaches a server
+  with a weaker chain on 1.2.1 is refused on 1.3.0, so reissue that server's certificates before
+  upgrading.
 
 ## [1.2.1] - 2026-12-17
 
