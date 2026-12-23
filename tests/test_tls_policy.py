@@ -17,6 +17,7 @@ from cryptography.x509.oid import NameOID
 from py20305 import tls_policy
 from py20305.client.tls import TlsConfig, create_ssl_context
 from py20305.config import TlsFileConfig
+from py20305.subscription.notification_server import NotificationServer
 from py20305.tls_policy import (
     ML_DSA_SIGALGS,
     PQC_DEFAULT_CIPHERSUITES,
@@ -356,6 +357,61 @@ def test_unknown_ciphersuite_is_refused_by_name():
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     with pytest.raises(ValueError, match="does not offer TLS_NOPE"):
         TlsPolicy(ciphersuites=("TLS_NOPE", "TLS_AES_256_GCM_SHA384")).apply(context)
+
+
+def test_default_client_keeps_security_level_0_for_ccm8(tmp_path):
+    paths = _write_pki(tmp_path, ml_dsa=False)
+    context = create_ssl_context(
+        TlsConfig(
+            client_cert=paths["client_cert"],
+            client_key=paths["client_key"],
+            ca_cert=paths["ca"],
+        )
+    )
+    assert context.security_level == 0
+
+
+@pytest.mark.parametrize(
+    ("ciphers", "level"),
+    [
+        (("ECDHE-ECDSA-AES256-GCM-SHA384",), 2),
+        (("ECDHE-ECDSA-AES128-CCM8", "ECDHE-ECDSA-AES256-GCM-SHA384"), 0),
+    ],
+)
+def test_forced_ciphers_set_security_level_0_only_for_ccm8(
+    tmp_path: Path, ciphers: tuple[str, ...], level: int
+) -> None:
+    paths = _write_pki(tmp_path, ml_dsa=False)
+    context = create_ssl_context(
+        TlsConfig(
+            client_cert=paths["client_cert"],
+            client_key=paths["client_key"],
+            ca_cert=paths["ca"],
+            policy=TlsPolicy(ciphers=ciphers),
+        )
+    )
+    assert context.security_level == level
+
+
+def test_tls13_minimum_restores_security_level_2():
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.set_ciphers("ECDHE-ECDSA-AES128-CCM8:@SECLEVEL=0")
+    TlsPolicy(min_version="1.3", max_version="1.3").apply(context)
+    assert context.security_level == 2
+
+
+@needs_pqc
+def test_pqc_client_and_listener_run_at_security_level_2(tmp_path):
+    paths = _write_pki(tmp_path, ml_dsa=True)
+    config = TlsConfig(
+        client_cert=paths["client_cert"],
+        client_key=paths["client_key"],
+        ca_cert=paths["ca"],
+        policy=TlsPolicy(pqc=True),
+    )
+    assert create_ssl_context(config).security_level == 2
+    listener = NotificationServer(tls=config)._create_server_ssl_context()
+    assert listener is not None and listener.security_level == 2
 
 
 @needs_pqc

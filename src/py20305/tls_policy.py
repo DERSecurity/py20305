@@ -236,13 +236,19 @@ class TlsPolicy:
             context.minimum_version = _VERSIONS[policy.min_version]
         if policy.max_version is not None:
             context.maximum_version = _VERSIONS[policy.max_version]
+        # The IEEE 2030.5 cipher string ends in @SECLEVEL=0, and a later set_ciphers
+        # without a level keeps it. Set the level each time: 0 only when a CCM-8 suite
+        # can be negotiated, 2 otherwise, so OpenSSL checks key sizes and signatures.
+        tls12_off = policy.min_version == "1.3"
         if policy.ciphers is not None:
-            cipher_string = ":".join(policy.ciphers)
             # OpenSSL 3 negotiates a CCM-8 suite only at security level 0: its 64-bit tag
             # counts as 64-bit security.
-            if any("CCM8" in name for name in policy.ciphers):
-                cipher_string += ":@SECLEVEL=0"
-            context.set_ciphers(cipher_string)
+            ccm8 = not tls12_off and any("CCM8" in name for name in policy.ciphers)
+            level = "0" if ccm8 else "2"
+            context.set_ciphers(":".join(policy.ciphers) + ":@SECLEVEL=" + level)
+        elif tls12_off:
+            # No TLS 1.2 suite is used, so only the security level matters here.
+            context.set_ciphers("DEFAULT:@SECLEVEL=2")
         if policy.ciphersuites is not None:
             _set(context, "set_ciphersuites", ":".join(policy.ciphersuites), where, "ciphersuites")
             # OpenSSL drops an unknown TLS 1.3 suite name without an error.
