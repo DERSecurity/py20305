@@ -8,6 +8,54 @@ bumps the major version, and the release note below says so explicitly.
 
 Nothing yet.
 
+## [1.3.0] - 2026-12-23
+
+### Added
+
+- **A TLS policy can replace the IEEE 2030.5 TLS defaults, with a post-quantum mode (#179).**
+  The `tls` section, `TlsConfig.policy` and the new `py20305.tls_policy.TlsPolicy` take
+  `min_version`, `max_version`, `ciphers`, `ciphersuites`, `groups` and `sigalgs`; each list
+  replaces the default list for that setting instead of adding to it. `pqc: true` restricts the
+  client and its notification listener to TLS 1.3 with ML-KEM key exchange (`X25519MLKEM768`,
+  `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`), ML-DSA signatures and `TLS_AES_256_GCM_SHA384`,
+  and requires an ML-DSA client certificate. Anything beyond TLS 1.2 is outside IEEE 2030.5 §6.4,
+  so it is off unless configured. The TLS 1.3 settings need Python 3.15 or later and `pqc` needs
+  OpenSSL 3.5 or later; on an older platform the configuration is refused rather than ignored.
+  Connection events and `SocketPair` now also report the negotiated group and signature schemes
+  (`tls_group`, `tls_server_sigalg`, `tls_client_sigalg`) on Python 3.15 or later.
+  The 112-bit floor on the server's certificate chain accepts ML-DSA keys and signatures. A
+  policy that negotiates no CCM-8 suite, `pqc` included, runs at OpenSSL security level 2 instead
+  of the level 0 the IEEE 2030.5 cipher string sets.
+
+### Deprecated
+
+- **`additional_ciphers` is deprecated in favor of the policy's `ciphers` list (#179).** It keeps
+  working as before and now logs that it is deprecated; it cannot be combined with `ciphers` or
+  `pqc`.
+
+### Fixed
+
+- **`from_xml` rejects text beside the child elements of an IEEE 2030.5 or CSIP-AUS element with `XmlParseError` on every supported xsdata release, and the lock moves to xsdata 26.12 and xsdata-pydantic 26.12 (#178).** xsdata 26.12 accepts and drops stray text after a child element in a type with a wildcard, such as `<DeviceCapability><TimeLink href="/tm"/>x</DeviceCapability>`, where earlier releases raised. `from_xml` now checks for that text itself before xsdata parses the body. The check matches the IEEE 2030.5 and CSIP-AUS namespace URIs exactly, so text inside an element from any other namespace, carried in a wildcard, is not checked. Only XML whitespace (space, tab, carriage return and line feed) is allowed beside child elements, so a non-breaking space is rejected. A comment or processing instruction is not a child element, so `<currentTime>1<!-- note --></currentTime>` still parses.
+
+### Security
+
+- **The client now refuses a server whose certificate chain is weaker than 112-bit security
+  (#164).** The mandatory AES-128-CCM-8 suite needs OpenSSL's security level 0, which also
+  switches off OpenSSL's own key-size and signature checks during chain verification, so a
+  server chain with a 1024-bit RSA key or a SHA-1 signature was accepted. Right after the
+  handshake, before any request is sent, every certificate in the server's verified chain, the
+  root included, must now have at least a 2048-bit RSA or DSA key or a 224-bit elliptic-curve
+  key, and be signed with SHA-256, SHA3-256 or longer. These are the checks of OpenSSL's security
+  level 2, except that SHA-224 signatures are refused too. As at level 2, a self-signed root's
+  own signature hash is not checked, since the root is trusted by being in the trust store. On
+  Python 3.11 and 3.12, which cannot return the verified chain, the server's own certificate is
+  checked. A connection that fails the check, including one whose certificate cannot be parsed,
+  is closed and the request fails with a certificate error that names the certificate and the
+  reason. The check is always on and has no setting to turn it off. This is a security fix
+  rather than a breaking change, so it ships in a minor release: a client that reaches a server
+  with a weaker chain on 1.2.1 is refused on 1.3.0, so reissue that server's certificates before
+  upgrading.
+
 ## [1.2.1] - 2026-12-17
 
 ### Fixed
