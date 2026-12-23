@@ -301,6 +301,12 @@ class ConnectionEvent:
         tls_cipher: The negotiated cipher suite, or None.
         peer_cert_sha256: The SHA-256 fingerprint of the certificate the peer
             presented, as lowercase hex, or None.
+        tls_group: The negotiated key-exchange group, or None. Known on Python 3.15
+            or later.
+        tls_server_sigalg: The signature scheme the server signed the handshake
+            with, or None. Known on Python 3.15 or later.
+        tls_client_sigalg: The signature scheme the client signed with, or None.
+            Known on Python 3.15 or later.
         timestamp: When the event was reported, in seconds since the Unix
             epoch.
     """
@@ -319,6 +325,9 @@ class ConnectionEvent:
     tls_version: str | None = None
     tls_cipher: str | None = None
     peer_cert_sha256: str | None = None
+    tls_group: str | None = None
+    tls_server_sigalg: str | None = None
+    tls_client_sigalg: str | None = None
     timestamp: float = field(default_factory=time.time)
 
 

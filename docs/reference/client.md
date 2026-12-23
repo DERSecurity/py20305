@@ -6,6 +6,8 @@ The protocol client: discovery, polling, mTLS transport and retry.
 
 ::: py20305.client.tls
 
+::: py20305.tls_policy
+
 ::: py20305.client.discovery
 
 ::: py20305.client.aggregation

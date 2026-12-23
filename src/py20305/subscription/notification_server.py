@@ -19,7 +19,7 @@ from lxml import etree
 from py20305._log import get_logger, one_line
 from py20305.client.connector import SocketPair, socket_pair_of
 from py20305.client.exchange import bounded, endpoint, root_element, validate
-from py20305.client.tls import build_cipher_string
+from py20305.client.tls import build_cipher_string, check_policy
 from py20305.models.sep.sep import Notification
 from py20305.observers import (
     NO_OBSERVERS,
@@ -317,6 +317,11 @@ class NotificationServer:
                 ", ".join(self._tls.additional_ciphers),
             )
         ctx.set_ciphers(build_cipher_string(self._tls))
+        # The client's policy applies to the listener too, so one setting governs both
+        # directions of the connection with the server.
+        if self._tls.policy is not None and not self._tls.policy.is_default():
+            check_policy(self._tls)
+            self._tls.policy.apply(ctx)
         ctx.load_cert_chain(str(self._tls.client_cert), str(self._tls.client_key))
         ctx.load_verify_locations(str(self._tls.ca_cert))
         if self._client_cert_mode == "off":
@@ -354,6 +359,9 @@ class NotificationServer:
                 tls_version=pair.tls_version,
                 tls_cipher=pair.tls_cipher,
                 peer_cert_sha256=pair.peer_cert_sha256,
+                tls_group=pair.tls_group,
+                tls_server_sigalg=pair.tls_server_sigalg,
+                tls_client_sigalg=pair.tls_client_sigalg,
             ),
         )
 

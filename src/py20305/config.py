@@ -33,6 +33,7 @@ from py20305.client.dnssd.wire import DEFAULT_SERVICE, validate_service, validat
 from py20305.connectors.config import DeviceConfig
 from py20305.history.config import HistoryConfig
 from py20305.server_profile import Edition, ServerProfile
+from py20305.tls_policy import TlsPolicy
 
 logger = get_logger(__name__)
 
@@ -415,9 +416,58 @@ class TlsFileConfig(_Strict):
         default=(),
         description=(
             "Extra TLS 1.2 cipher suites, each naming exactly one suite. For peers presenting "
-            "RSA certificates, which the IEEE 2030.5 ECDSA-only baseline cannot handshake with."
+            "RSA certificates, which the IEEE 2030.5 ECDSA-only baseline cannot handshake with. "
+            "Deprecated: list every suite in ciphers instead."
         ),
     )
+    min_version: Literal["1.2", "1.3"] | None = Field(
+        default=None,
+        description="Lowest TLS version. IEEE 2030.5 allows TLS 1.2 only (§6.4).",
+    )
+    max_version: Literal["1.2", "1.3"] | None = Field(
+        default=None,
+        description="Highest TLS version. IEEE 2030.5 allows TLS 1.2 only (§6.4).",
+    )
+    ciphers: tuple[str, ...] | None = Field(
+        default=None,
+        description=(
+            "TLS 1.2 cipher suites that replace the IEEE 2030.5 list, each naming exactly "
+            "one suite, such as ECDHE-ECDSA-AES128-CCM8."
+        ),
+    )
+    ciphersuites: tuple[str, ...] | None = Field(
+        default=None,
+        description="TLS 1.3 cipher suites, in order, such as TLS_AES_256_GCM_SHA384.",
+    )
+    groups: tuple[str, ...] | None = Field(
+        default=None,
+        description="Key-exchange groups, in order, such as X25519MLKEM768 or secp256r1.",
+    )
+    sigalgs: tuple[str, ...] | None = Field(
+        default=None,
+        description="Signature schemes, such as mldsa65 or ecdsa_secp256r1_sha256.",
+    )
+    pqc: bool = Field(
+        default=False,
+        description=(
+            "Post-quantum only: TLS 1.3 with ML-KEM key exchange and ML-DSA signatures, and an "
+            "ML-DSA client certificate. Outside IEEE 2030.5, which allows TLS 1.2 only; use it "
+            "only with a server that supports it."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _policy_is_valid(self) -> TlsFileConfig:
+        """Refuse a TLS policy that is inconsistent, before any connection is tried."""
+        policy = self.policy()
+        if self.additional_ciphers and (policy.ciphers is not None or policy.pqc):
+            other = "ciphers" if policy.ciphers is not None else "pqc"
+            raise ValueError(f"tls.additional_ciphers cannot be combined with tls.{other}")
+        return self
+
+    def policy(self) -> TlsPolicy:
+        """Return the TLS policy these settings name."""
+        return TlsPolicy.from_mapping(self.model_dump(), where="tls")
 
 
 class SubscriptionConfig(_Strict):

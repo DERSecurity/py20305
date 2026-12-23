@@ -4,10 +4,11 @@ The mandatory AES-128-CCM-8 suite needs OpenSSL's security level 0, which also
 switches off OpenSSL's key-size and signature checks during chain verification.
 The client puts back what security level 2 would enforce after the handshake:
 every certificate in the server's chain, the root included, must have at least
-a 2048-bit RSA or DSA key or a 224-bit EC key, and be signed with SHA-256, SHA3-256
-or stronger. As at level 2, a self-signed root's own signature hash is exempt. These
-tests pin the floor itself, where the connector applies it, and that a real
-handshake OpenSSL accepts at level 0 is still refused.
+a 2048-bit RSA or DSA key, a 224-bit EC key, or an EdDSA or ML-DSA key, and be
+signed with SHA-256, SHA3-256 or stronger, or with ML-DSA. As at level 2, a
+self-signed root's own signature hash is exempt. These tests pin the floor
+itself, where the connector applies it, and that a real handshake OpenSSL accepts
+at level 0 is still refused.
 """
 
 from __future__ import annotations
@@ -26,6 +27,11 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from cryptography.x509.oid import NameOID
+
+try:
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+except ImportError:  # cryptography without ML-DSA
+    mldsa = None  # type: ignore[assignment]
 
 from py20305.client.connector import Ieee2030TCPConnector
 from py20305.client.tls import (
@@ -76,9 +82,18 @@ def _cert(
         builder = builder.add_extension(
             x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False
         )
-    if isinstance(issuer_key, ed25519.Ed25519PrivateKey):
+    if isinstance(issuer_key, ed25519.Ed25519PrivateKey) or _is_ml_dsa(issuer_key):
         return builder.sign(issuer_key, None)
     return builder.sign(issuer_key, algorithm or hashes.SHA256())
+
+
+def _is_ml_dsa(key: Any) -> bool:
+    return mldsa is not None and isinstance(
+        key, mldsa.MLDSA44PrivateKey | mldsa.MLDSA65PrivateKey | mldsa.MLDSA87PrivateKey
+    )
+
+
+needs_ml_dsa = pytest.mark.skipif(mldsa is None, reason="needs cryptography with ML-DSA")
 
 
 def _der(cert: x509.Certificate) -> bytes:
@@ -136,6 +151,29 @@ def test_a_p256_sha256_chain_passes() -> None:
 def test_an_ed25519_certificate_passes() -> None:
     key = ed25519.Ed25519PrivateKey.generate()
     assert weak_certificate_reason([_der(_cert("ed", key))]) is None
+
+
+@needs_ml_dsa
+@pytest.mark.parametrize(
+    "leaf_class", ["MLDSA44PrivateKey", "MLDSA65PrivateKey", "MLDSA87PrivateKey"]
+)
+def test_an_ml_dsa_chain_passes(leaf_class: str) -> None:
+    chain = _chain(getattr(mldsa, leaf_class).generate(), ca_key=mldsa.MLDSA65PrivateKey.generate())
+    assert weak_certificate_reason(chain) is None
+    verify_ieee2030_5_chain(chain)
+
+
+@needs_ml_dsa
+def test_an_ml_dsa_leaf_under_an_ecdsa_ca_passes() -> None:
+    chain = _chain(mldsa.MLDSA65PrivateKey.generate())
+    assert weak_certificate_reason(chain) is None
+
+
+@needs_ml_dsa
+def test_a_weak_ca_above_an_ml_dsa_leaf_is_refused() -> None:
+    chain = _chain(mldsa.MLDSA65PrivateKey.generate(), ca_key=rsa.generate_private_key(65537, 1024))
+    found = weak_certificate_reason(chain)
+    assert found is not None and found.startswith("CN=ca") and "RSA key of 1024 bits" in found
 
 
 @pytest.mark.parametrize(
@@ -284,6 +322,15 @@ def test_the_connector_refuses_a_weak_verified_chain() -> None:
     weak.get_verified_chain.return_value = _chain(rsa.generate_private_key(65537, 1024))
     with pytest.raises(CertChainError, match="RSA key of 1024 bits"):
         Ieee2030TCPConnector._audit_peer_chain(_transport(weak))
+
+
+@needs_ml_dsa
+def test_the_connector_accepts_an_ml_dsa_verified_chain() -> None:
+    strong = MagicMock()
+    strong.get_verified_chain.return_value = _chain(
+        mldsa.MLDSA65PrivateKey.generate(), ca_key=mldsa.MLDSA65PrivateKey.generate()
+    )
+    Ieee2030TCPConnector._audit_peer_chain(_transport(strong))
 
 
 def test_without_the_verified_chain_the_leaf_is_checked() -> None:

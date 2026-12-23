@@ -11,6 +11,7 @@ from cryptography import x509
 from cryptography.x509.oid import ExtensionOID
 
 from py20305._log import get_logger
+from py20305.tls_policy import ML_DSA_KEY_OIDS, TlsPolicy
 
 logger = get_logger(__name__)
 
@@ -75,6 +76,39 @@ class TlsConfig:
     # override per peer (e.g. "X-LFDI") when a peer expects a different header.
     # Only honored when send_lfdi_header is True.
     lfdi_header_name: str = "LFDI"
+    # Replaces the IEEE 2030.5 defaults above for each setting it names: versions,
+    # TLS 1.2 suites, TLS 1.3 suites, groups and signature schemes. None keeps them.
+    # Anything beyond TLS 1.2 is outside IEEE 2030.5 §6.4; see py20305.tls_policy.
+    policy: TlsPolicy | None = None
+
+
+def check_policy(config: TlsConfig) -> None:
+    """Refuse a policy that conflicts with ``additional_ciphers`` or with the certificate.
+
+    ``additional_ciphers`` is deprecated in favor of ``policy.ciphers``; the two
+    cannot be combined, and neither can ``additional_ciphers`` and ``policy.pqc``.
+
+    Raises:
+        ValueError: Naming the conflicting settings.
+    """
+    policy = config.policy
+    if policy is None or policy.is_default():
+        return
+    where = policy.where
+    if config.additional_ciphers and policy.ciphers is not None:
+        raise ValueError(
+            f"{where}.additional_ciphers cannot be combined with {where}.ciphers; "
+            f"list every suite in {where}.ciphers"
+        )
+    if config.additional_ciphers and policy.pqc:
+        raise ValueError(
+            f"{where}.additional_ciphers adds TLS 1.2 suites, which {where}.pqc does not use; "
+            "remove it"
+        )
+    if policy.pqc:
+        policy.check_certificate(
+            Path(config.client_cert).read_bytes(), source=str(config.client_cert)
+        )
 
 
 def build_cipher_string(config: TlsConfig) -> str:
@@ -116,10 +150,14 @@ def create_ssl_context(config: TlsConfig) -> ssl.SSLContext:
     ctx.check_hostname = config.check_hostname
     if config.additional_ciphers:
         logger.warning(
-            "TLS cipher policy relaxed beyond IEEE 2030.5 baseline; additional ciphers: %s",
+            "TLS cipher policy relaxed beyond IEEE 2030.5 baseline; additional ciphers: %s "
+            "(additional_ciphers is deprecated; list every suite in the policy's ciphers instead)",
             ", ".join(config.additional_ciphers),
         )
     ctx.set_ciphers(build_cipher_string(config))
+    if config.policy is not None and not config.policy.is_default():
+        check_policy(config)
+        config.policy.apply(ctx)
     ctx.load_cert_chain(str(config.client_cert), str(config.client_key))
     ctx.load_verify_locations(str(config.ca_cert))
     ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
@@ -181,12 +219,24 @@ def _is_self_signed(cert: x509.Certificate) -> bool:
     return True
 
 
+def _key_algorithm_oid(cert: x509.Certificate) -> str | None:
+    """Return the dotted OID of the certificate's public key algorithm, or None.
+
+    ``Certificate.public_key_algorithm_oid`` needs cryptography 43 or later.
+    """
+    algorithm = getattr(cert, "public_key_algorithm_oid", None)
+    return algorithm.dotted_string if algorithm is not None else None
+
+
 def weak_certificate_reason(chain_der: list[bytes]) -> str | None:
     """Why a certificate chain falls below a 112-bit security floor, or None.
 
     Checks every certificate's public key size and the hash it is signed with.
     The root's key is included: a weak trust anchor weakens everything under it.
-    Ed25519 and Ed448 keys meet the floor by construction.
+    Ed25519, Ed448 and ML-DSA keys meet the floor by construction, and so do
+    ML-DSA signatures. ML-DSA-44, the smallest parameter set, is NIST security
+    category 2 (FIPS 204). ML-DSA is recognized by its OID because older
+    cryptography releases cannot load its keys.
 
     A self-signed root's own signature hash is not checked, as security level 2
     does not check it: a trust anchor is trusted because it is in the trust
@@ -210,22 +260,25 @@ def weak_certificate_reason(chain_der: list[bytes]) -> str | None:
         except ValueError as exc:
             return f"certificate {index} in the chain cannot be parsed: {exc}"
         subject = cert.subject.rfc4514_string() or "(no subject)"
-        try:
-            key = cert.public_key()
-        except (ValueError, UnsupportedAlgorithm) as exc:
-            return f"{subject}: public key cannot be read: {exc}"
-        if isinstance(key, ed25519.Ed25519PublicKey | ed448.Ed448PublicKey):
+        if _key_algorithm_oid(cert) not in ML_DSA_KEY_OIDS:
+            try:
+                key = cert.public_key()
+            except (ValueError, UnsupportedAlgorithm) as exc:
+                return f"{subject}: public key cannot be read: {exc}"
+            if isinstance(key, ed25519.Ed25519PublicKey | ed448.Ed448PublicKey):
+                continue
+            if isinstance(key, ec.EllipticCurvePublicKey):
+                kind, bits = "ec", key.curve.key_size
+            elif isinstance(key, rsa.RSAPublicKey):
+                kind, bits = "rsa", key.key_size
+            elif isinstance(key, dsa.DSAPublicKey):
+                kind, bits = "dsa", key.key_size
+            else:
+                return f"{subject}: unsupported key type"
+            if bits < _MIN_KEY_BITS[kind]:
+                return f"{subject}: {kind.upper()} key of {bits} bits"
+        if cert.signature_algorithm_oid.dotted_string in ML_DSA_KEY_OIDS:
             continue
-        if isinstance(key, ec.EllipticCurvePublicKey):
-            kind, bits = "ec", key.curve.key_size
-        elif isinstance(key, rsa.RSAPublicKey):
-            kind, bits = "rsa", key.key_size
-        elif isinstance(key, dsa.DSAPublicKey):
-            kind, bits = "dsa", key.key_size
-        else:
-            return f"{subject}: unsupported key type"
-        if bits < _MIN_KEY_BITS[kind]:
-            return f"{subject}: {kind.upper()} key of {bits} bits"
         try:
             algorithm = cert.signature_hash_algorithm
         except UnsupportedAlgorithm:

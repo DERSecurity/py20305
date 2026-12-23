@@ -280,6 +280,7 @@ def build_client(config: ClientConfig) -> tuple[CsipClient, str]:
         ca_cert=config.tls.ca_cert,
         check_hostname=config.tls.check_hostname,
         additional_ciphers=config.tls.additional_ciphers,
+        policy=config.tls.policy(),
     )
     own_lfdi = compute_lfdi(config.tls.client_cert.read_text())
 

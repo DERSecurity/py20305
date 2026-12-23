@@ -397,6 +397,9 @@ class Sep2Client:
                 tls_version=pair.tls_version,
                 tls_cipher=pair.tls_cipher,
                 peer_cert_sha256=pair.peer_cert_sha256,
+                tls_group=pair.tls_group,
+                tls_server_sigalg=pair.tls_server_sigalg,
+                tls_client_sigalg=pair.tls_client_sigalg,
             ),
         )
 
