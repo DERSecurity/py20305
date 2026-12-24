@@ -200,6 +200,39 @@ def test_cipher_alias_is_refused():
         TlsPolicy(ciphers=("AES",))
 
 
+@pytest.mark.parametrize(
+    ("field", "entry"),
+    [
+        ("ciphersuites", "DEFAULT"),
+        ("ciphersuites", "TLS_AES_256_GCM_SHA384+TLS_AES_128_GCM_SHA256"),
+        ("groups", "?X25519MLKEM768"),
+        ("groups", "*X25519MLKEM768"),
+        ("groups", "X25519MLKEM768/secp256r1"),
+        ("groups", "-X25519"),
+        ("groups", "DEFAULT"),
+        ("groups", "default"),
+        ("sigalgs", "ECDSA+SHA256"),
+        ("sigalgs", "?mldsa65"),
+        ("sigalgs", "ALL"),
+    ],
+)
+def test_list_entry_with_an_openssl_operator_or_keyword_is_refused(field, entry):
+    with pytest.raises(ValueError, match=rf"tls\.{field}: .* is not one name"):
+        TlsPolicy(**{field: (entry,)})
+
+
+@pytest.mark.parametrize(
+    ("field", "names"),
+    [
+        ("ciphersuites", ("TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256")),
+        ("groups", ("X25519MLKEM768", "SecP256r1MLKEM768", "secp256r1", "P-256", "ffdhe2048")),
+        ("sigalgs", ("mldsa65", "ecdsa_secp256r1_sha256", "rsa_pss_rsae_sha256", "ed25519")),
+    ],
+)
+def test_list_entries_that_are_single_names_are_accepted(field, names):
+    assert getattr(TlsPolicy(**{field: names}), field) == names
+
+
 def test_ccm8_cipher_is_accepted():
     assert TlsPolicy(ciphers=("ECDHE-ECDSA-AES128-CCM8",)).ciphers == ("ECDHE-ECDSA-AES128-CCM8",)
 
