@@ -269,6 +269,36 @@ def test_pqc_accepts_an_ml_dsa_certificate(tmp_path):
     TlsPolicy(pqc=True).check_certificate(paths["client_cert"].read_bytes())
 
 
+class _OldOpenSslConnection:
+    """A connection on Python 3.15 built against OpenSSL older than 3.2."""
+
+    def version(self):
+        return "TLSv1.3"
+
+    def cipher(self):
+        return ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256)
+
+    def group(self):
+        raise NotImplementedError("Getting selected group requires OpenSSL 3.2 or later.")
+
+    def server_sigalg(self):
+        return "ecdsa_secp256r1_sha256"
+
+    def client_sigalg(self):
+        return None
+
+
+def test_connection_details_reports_no_group_when_openssl_cannot_give_it():
+    details = connection_details(_OldOpenSslConnection())
+    assert details == {
+        "version": "TLSv1.3",
+        "cipher": "TLS_AES_256_GCM_SHA384",
+        "group": None,
+        "server_sigalg": "ecdsa_secp256r1_sha256",
+        "client_sigalg": None,
+    }
+
+
 def test_describe_connection_leaves_out_unknown_values():
     line = describe_connection(
         {"version": "TLSv1.3", "cipher": "TLS_AES_256_GCM_SHA384", "group": None}

@@ -311,6 +311,8 @@ def connection_details(tls_object: Any) -> dict[str, str | None]:
 
     ``tls_object`` is an ``ssl.SSLSocket`` or ``ssl.SSLObject``. The group and the
     signature schemes are known only on Python 3.15 or later; earlier they are None.
+    They are also None where OpenSSL cannot report them: Python 3.15 raises
+    ``NotImplementedError`` for the group below OpenSSL 3.2.
     """
 
     def ask(name: str) -> str | None:
@@ -319,7 +321,7 @@ def connection_details(tls_object: Any) -> dict[str, str | None]:
             return None
         try:
             answer = method()
-        except (ssl.SSLError, ValueError, OSError):
+        except (ssl.SSLError, ValueError, OSError, NotImplementedError):
             return None
         return answer if isinstance(answer, str) else None
 
