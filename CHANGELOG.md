@@ -8,6 +8,16 @@ bumps the major version, and the release note below says so explicitly.
 
 Nothing yet.
 
+## [1.3.1] - 2026-12-24
+
+### Fixed
+
+- **`tls_policy.connection_details()` reports the group as `None` when OpenSSL cannot give it, instead of raising (#182).** On Python 3.15 built against OpenSSL older than 3.2, `SSLSocket.group()` raises `NotImplementedError`, so a caller that logged or reported a connection's negotiated values failed on such a platform. The version, cipher suite and signature schemes are still reported.
+
+### Security
+
+- **`TlsPolicy` refuses an OpenSSL list operator or keyword in `ciphersuites`, `groups` and `sigalgs` (#182).** Each entry must be exactly one name. Before, an entry such as `?X25519MLKEM768`, `*X25519MLKEM768`, `X25519MLKEM768/secp256r1`, `-X25519` or `DEFAULT` in `groups`, or `ECDSA+SHA256` in `sigalgs`, was passed to OpenSSL, which read it as an instruction to add, remove or reorder names the policy did not list. `ciphers` already accepted only TLS 1.2 suites this OpenSSL offers.
+
 ## [1.3.0] - 2026-12-23
 
 ### Added
