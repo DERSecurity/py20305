@@ -20,6 +20,7 @@ This module needs only the standard library and ``cryptography``.
 from __future__ import annotations
 
 import functools
+import re
 import ssl
 import sys
 from collections.abc import Iterable, Mapping
@@ -60,6 +61,18 @@ _LIST_FIELDS = ("ciphers", "ciphersuites", "groups", "sigalgs")
 
 #: The fields that need Python 3.15's context methods.
 _NEEDS_315 = ("ciphersuites", "groups", "sigalgs")
+
+#: The pattern each name in ``ciphersuites``, ``groups`` and ``sigalgs`` must match.
+#: OpenSSL's list operators ('?', '*', '/', '+', ':', and '-' first) do not match.
+#: ``ciphers`` is checked against :func:`known_tls12_suites` instead.
+_NAME_PATTERNS: Mapping[str, re.Pattern[str]] = {
+    "ciphersuites": re.compile(r"^TLS_[A-Z0-9_]+$"),
+    "groups": re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$"),
+    "sigalgs": re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$"),
+}
+
+#: Keywords OpenSSL expands into a list of names. A policy names each entry.
+_LIST_KEYWORDS = frozenset({"ALL", "DEFAULT"})
 
 
 def has_policy_api() -> bool:
@@ -147,6 +160,16 @@ class TlsPolicy:
                     f"{where}.ciphers: {name!r} is not one TLS 1.2 cipher suite this OpenSSL "
                     "offers; give exact suite names such as ECDHE-ECDSA-AES128-CCM8"
                 )
+        # OpenSSL reads an operator or keyword in these lists as an instruction, so an
+        # entry such as "?X25519MLKEM768", "-X25519" or "DEFAULT" would add, remove or
+        # reorder names the policy does not list.
+        for field, pattern in _NAME_PATTERNS.items():
+            for name in getattr(self, field) or ():
+                if name.upper() in _LIST_KEYWORDS or not pattern.fullmatch(name):
+                    raise ValueError(
+                        f"{where}.{field}: {name!r} is not one name; list each entry by its "
+                        "own name, without OpenSSL operators or keywords"
+                    )
         if self.pqc:
             self._check_pqc()
 
@@ -311,6 +334,8 @@ def connection_details(tls_object: Any) -> dict[str, str | None]:
 
     ``tls_object`` is an ``ssl.SSLSocket`` or ``ssl.SSLObject``. The group and the
     signature schemes are known only on Python 3.15 or later; earlier they are None.
+    They are also None where OpenSSL cannot report them: Python 3.15 raises
+    ``NotImplementedError`` for the group below OpenSSL 3.2.
     """
 
     def ask(name: str) -> str | None:
@@ -319,7 +344,7 @@ def connection_details(tls_object: Any) -> dict[str, str | None]:
             return None
         try:
             answer = method()
-        except (ssl.SSLError, ValueError, OSError):
+        except (ssl.SSLError, ValueError, OSError, NotImplementedError):
             return None
         return answer if isinstance(answer, str) else None
 
